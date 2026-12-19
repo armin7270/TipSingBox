@@ -24,7 +24,7 @@
 	branch = go
 [submodule "replace/amneziawg-go"]
 	path = replace/amneziawg-go
-	url = https://github.com/hiddify/amneziawg-go.git
+	url = https://github.com/armin7270/TipAmneziaWG.git
 	branch = v5
 [submodule "replace/sing-mux"]
 	path = replace/sing-mux

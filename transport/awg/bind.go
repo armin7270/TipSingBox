@@ -2,7 +2,6 @@ package awg
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -127,12 +126,17 @@ func (b *bind_adapter) Send(bufs [][]byte, ep conn.Endpoint) error {
 	conn := b.sendConn(bufs, ep) //H: set by the receive loop, once it has dialed
 
 	if conn == nil {
-		return errors.ErrUnsupported
+		// H: no connection yet (the packets are held, see h_bind_later.go) or the
+		// bind is closed. ErrUnsupported here made the device log every send as
+		// "unsupported operation" while the endpoint unloaded or the detour was
+		// down; ErrClosed is the transient state it is, and the device does not
+		// log it as an error. //H
+		return net.ErrClosed //H
 	}
 
 	bindEp, ok := ep.(*bind_endpoint)
 	if !ok {
-		return errors.ErrUnsupported
+		return net.ErrClosed //H
 	}
 
 	udpAddr := &net.UDPAddr{
