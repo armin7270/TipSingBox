@@ -533,13 +533,45 @@ func TestH_GroupSequentialDetourNotReadyIsNoFailure(t *testing.T) {
 	require.EqualValues(t, 1, viaHop.calls.Load())
 	require.Equal(t, -1, group.sequential.score("via-hop"), "with the detour ready the failure counts")
 
-	// no server has a ready detour: the query fails at once
+	// no server has a ready detour: the servers are asked anyway, so a detour
+	// that is still connecting (SSH, AmneziaWG) gets its chance to finish; this
+	// one only fails, and loses no point for it
 	hop.status = adapter.StatusConnecting
 	only, err := NewGroup(ctx, log.NewNOPFactory().Logger(), "only-hop", option.GroupDNSServerOptions{Mode: C.DNSGroupModeSequential, Servers: []string{"via-hop"}})
 	require.NoError(t, err)
 	_, err = hExchange(t, only)
-	require.ErrorContains(t, err, "has a ready detour")
+	require.Error(t, err)
+	require.EqualValues(t, 2, viaHop.calls.Load(), "asked even though its detour is not ready, as no server's is")
+	require.Equal(t, -1, group.sequential.score("via-hop"), "no point lost while the detour was not ready")
+}
+
+// At the start of a connection every server of the group can sit behind a detour that is still
+// connecting (the balancer picked SSH, whose handshake is not done): the query must not fail at
+// once with "no DNS server ... has a ready detour", because dialing through that detour waits
+// for it and then answers, as a plain connection through it does.
+func TestH_GroupSequentialNoReadyDetourStillAsks(t *testing.T) {
+	hop := &hStatusOutbound{status: adapter.StatusConnecting}
+	viaHop := hMember("via-hop", func(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+		// the dial waits for the detour, then the server answers
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		hop.status = adapter.StatusReady
+		return hReply("9.9.9.9")(ctx, message)
+	})
+	viaHop.detour = "hop"
+	ctx := service.ContextWith[adapter.OutboundManager](hGroupContext(viaHop), hOutboundManager{outbounds: map[string]adapter.Outbound{"hop": hop}})
+	transport, err := NewGroup(ctx, log.NewNOPFactory().Logger(), "dns-remote-group", option.GroupDNSServerOptions{Mode: C.DNSGroupModeSequential, Servers: []string{"via-hop"}})
+	require.NoError(t, err)
+	group := transport.(*GroupTransport)
+
+	response, err := hExchange(t, group)
+	require.NoError(t, err)
+	require.Equal(t, []string{"9.9.9.9"}, hAnswerIPs(response))
 	require.EqualValues(t, 1, viaHop.calls.Load())
+	require.Equal(t, 0, group.sequential.score("via-hop"), "it answered while its detour was connecting: no point either way")
 }
 
 // The server listed first goes through WARP, which is still connecting at start, and a fallback

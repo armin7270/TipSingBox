@@ -156,8 +156,19 @@ func (t *GroupTransport) exchangeSequential(ctx context.Context, transportManage
 		}
 	}
 	if len(order) == 0 {
-		callback(nil, E.New("no DNS server of ", t.Tag(), " has a ready detour"))
-		return
+		// No server's detour is ready, as at the start of a connection, when the
+		// balancer has picked a proxy that is still connecting (SSH, AmneziaWG):
+		// ask the servers anyway, in order. Dialing through such a detour waits
+		// for it to finish connecting and then answers, as a plain connection
+		// through it does; failing at once only left every query of the first
+		// seconds unanswered. None of them gains a point for answering while
+		// its detour was connecting (passedOver), and one that fails while its
+		// detour is still not ready loses none (settle).
+		order = t.sequential.order(t.serverTags)
+		passedOver = make([]bool, len(order))
+		for i := range passedOver {
+			passedOver[i] = true
+		}
 	}
 	generation := t.sequential.generation.Load()
 	query := sequentialQuery{group: t, transportManager: transportManager, order: order, passedOver: passedOver, message: message}
