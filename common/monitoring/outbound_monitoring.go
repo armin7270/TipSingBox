@@ -86,6 +86,7 @@ type OutboundMonitoring struct {
 	quality          atomic.Pointer[quality]   // H: what is measured beyond the URL test (jitter, transfer check); a hot reload sets it, see h_schedule.go
 	ipv6Declared     map[string]bool           // H: option.MonitoringOptions.IPv6Declared
 	serverIPs        serverIpInfos             // H: the IP info of the servers looked up in this run, see h_server_ipinfo.go
+	exitIPs          exitIpInfos               // H: the exit IP info by server address, see h_exit_ipinfo.go
 	ipLookups        chan struct{}             // H: a slot per running exit IP lookup, see h_exit_ipinfo.go
 	ipLookingUp      sync.Map                  // H: the outbounds (adapter.Outbound) whose exit IP lookup runs, see h_exit_ipinfo.go
 	currentLinkIndex atomic.Uint32

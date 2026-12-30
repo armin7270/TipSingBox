@@ -83,7 +83,7 @@ stops answering; during a regular cycle, until it stops answering.
   delay, whichever is larger, so the jitter between two close servers does not move the
   group. A member that failed its test is left at once for the fastest live one; when no
   member is live, the selection stays. A member that took the selection with a real ping stays
-  for 30 s while it answers, whatever faster result comes in, then the best known takes it: the
+  for `min_stay` (30 s when unset) while it answers, whatever faster result comes in, then the best known takes it: the
   first cycle's results arrive one by one, and the selection hopped at each faster one. A ping
   cached from the previous run decides nothing and is not shown: it only orders the members
   until the real pings arrive (the first choice at start, and the order the cycle tests them
@@ -181,6 +181,8 @@ until it fails (its first-alive goal).
 | `tolerance_ratio` | number | `0.1` | For `lowest-delay`: how much faster, as a share of the selected member's delay, another member must be to take the selection. The larger of the two tolerances applies. |
 | `jitter_weight` | number | `0` | For `lowest-delay`: rank a member by its delay plus this many times its jitter; needs the monitoring's `measure_jitter`. `0` ranks by delay alone. |
 | `transfer_weight` | number | `0` | For `lowest-delay`: rank a member by its delay plus this many times the time its transfer check took, in ms; needs the monitoring's `transfer_check`. `0` ranks by delay alone. |
+| `min_stay` | duration | `30s` | For `lowest-delay`: how long a member that took the selection with a real ping stays while it answers. A member that stops answering is left at once. |
+| `switch_confirmations` | int | `1` | For `lowest-delay`: in how many consecutive measurements a member must be faster than the selected one by more than the tolerance before it takes the selection. One fast ping on a jittery network does not move the selection. |
 
 ## See also
 

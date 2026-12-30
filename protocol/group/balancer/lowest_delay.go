@@ -15,14 +15,16 @@ type LowestDelay struct {
 	outbounds        map[string][]adapter.Outbound
 	udpOutbounds     []adapter.Outbound
 	selectedOutbound map[string]adapter.Outbound
-	tolerance        uint16            // a member takes the selection when faster by more than this ...
-	toleranceRatio   float64           // ... and than this share of the selected member's delay
-	logger           log.ContextLogger // H: the LOWEST log, set by the balancer; nil in tests
-	tag              string            // H: the group's tag, for the log
-	heldSince        time.Time         // H: the cycle the hold was last logged for, see logHold
-	lastRival        string            // H: the faster member last logged as rejected, see logKeep
-	switchedAt       time.Time         // H: when a member with a real ping took the selection, see minStay
-	stay             time.Duration     // H: how long that member stays while it answers, minStay
+	tolerance        uint16                   // a member takes the selection when faster by more than this ...
+	toleranceRatio   float64                  // ... and than this share of the selected member's delay
+	logger           log.ContextLogger        // H: the LOWEST log, set by the balancer; nil in tests
+	tag              string                   // H: the group's tag, for the log
+	heldSince        time.Time                // H: the cycle the hold was last logged for, see logHold
+	lastRival        string                   // H: the faster member last logged as rejected, see logKeep
+	switchedAt       time.Time                // H: when a member with a real ping took the selection, see minStay
+	stay             time.Duration            // H: how long that member stays while it answers, minStay
+	confirmations    int                      // H: consecutive measurements a challenger must win by the tolerance, see option.SwitchConfirmations
+	streak           map[string]*switchStreak // H: the challenger winning so far, per network
 
 	mu sync.Mutex
 }
@@ -37,6 +39,14 @@ func NewLowestDelay(outbounds []adapter.Outbound, options option.BalancerOutboun
 	if ratio <= 0 {
 		ratio = defaultToleranceRatio
 	}
+	stay := minStay          //H
+	if options.MinStay > 0 { //H
+		stay = options.MinStay.Build() //H
+	} //H
+	confirmations := options.SwitchConfirmations //H
+	if confirmations < 1 {                       //H
+		confirmations = 1 //H
+	} //H
 	return &LowestDelay{
 		outbounds: couts,
 		selectedOutbound: map[string]adapter.Outbound{
@@ -45,7 +55,9 @@ func NewLowestDelay(outbounds []adapter.Outbound, options option.BalancerOutboun
 		},
 		tolerance:      tolerance,
 		toleranceRatio: ratio,
-		stay:           minStay, //H
+		stay:           stay,                       //H
+		confirmations:  confirmations,              //H
+		streak:         map[string]*switchStreak{}, //H
 	}
 }
 
@@ -85,6 +97,7 @@ func (s *LowestDelay) UpdateOutboundsInfo(history map[string]*adapter.URLTestHis
 			continue
 		}
 		if best == nil || best.Tag() == current.Tag() {
+			s.forgetStreak(net) //H: the selected member won this measurement
 			continue
 		}
 		currentHis, bestHis := history[current.Tag()], history[best.Tag()]                 //H
@@ -101,10 +114,16 @@ func (s *LowestDelay) UpdateOutboundsInfo(history map[string]*adapter.URLTestHis
 				continue                                                                                            //H
 			} //H
 			if !leaves && uint32(bestMeasured)+threshold >= uint32(currentMeasured) { //H
+				s.forgetStreak(net)                                                                  //H
 				s.logKeep(net, current, best, history, "not faster by more than ", threshold, " ms") //H
 				continue
 			}
+			if !leaves && !s.confirmed(net, best.Tag(), bestHis.Time) { //H: faster once is jitter, not a reason to move
+				s.logKeep(net, current, best, history, "faster, waiting for it to stay faster") //H
+				continue                                                                        //H
+			} //H
 		} //H
+		s.forgetStreak(net)                                                                //H
 		s.logSwitch(net, current, best, history, currentMeasured, bestMeasured, threshold) //H
 		s.selectedOutbound[net] = best
 		if answers(bestHis) && net == N.NetworkTCP { //H: a real ping: it stays a while

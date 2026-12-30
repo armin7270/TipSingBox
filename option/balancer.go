@@ -27,4 +27,12 @@ type BalancerOutboundOptions struct {
 	// fastest ranks first. A member without a measured time counts as the slowest measured
 	// one; 0 ranks by delay. //H
 	TransferWeight float64 `json:"transfer_weight,omitempty"` //H
+	// lowest-delay: how long a member that took the selection with a real ping stays while it
+	// answers, whatever faster result comes in; 0 is 30s. A member that stops answering is
+	// left at once. //H
+	MinStay badoption.Duration `json:"min_stay,omitempty"` //H
+	// lowest-delay: in how many consecutive measurements a member must be faster than the
+	// selected one by more than the tolerance before it takes the selection; 0 or 1 is one
+	// measurement. One fast ping on a jittery network does not move the selection. //H
+	SwitchConfirmations int `json:"switch_confirmations,omitempty"` //H
 }

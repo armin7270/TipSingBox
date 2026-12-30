@@ -2,10 +2,51 @@ package monitoring
 
 import (
 	"context"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/hiddify/ipinfo"
 )
+
+// exitIpInfos is what this run learned of each exit, by the server address of the outbound
+// that was asked through: the protocols of one panel server share an exit, and each of them
+// asking the IP info service separately earned a 429 for a display value. One lookup per
+// server address, through a proxy, never direct; a failed lookup is forgotten.
+type exitIpInfos struct {
+	access   sync.Mutex
+	byServer map[string]*serverIpInfoLookup
+}
+
+func (s *exitIpInfos) lookup(ctx context.Context, server string, look func() *ipinfo.IpInfo) *ipinfo.IpInfo {
+	if server == "" {
+		return look()
+	}
+	s.access.Lock()
+	if s.byServer == nil {
+		s.byServer = make(map[string]*serverIpInfoLookup)
+	}
+	if running, found := s.byServer[server]; found {
+		s.access.Unlock()
+		select {
+		case <-running.done:
+			return running.info
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	running := &serverIpInfoLookup{done: make(chan struct{})}
+	s.byServer[server] = running
+	s.access.Unlock()
+
+	running.info = look()
+	if running.info == nil {
+		s.access.Lock()
+		delete(s.byServer, server)
+		s.access.Unlock()
+	}
+	close(running.done)
+	return running.info
+}
 
 // ipLookupSlots is how many exit IP lookups run at once. Each is a handshake through a proxy;
 // the URL tests already open up to workers of them, and a burst of handshakes is what a
@@ -67,11 +108,14 @@ func (m *OutboundMonitoring) lookUpExit(tag string, out *outboundState) *ipinfo.
 	}
 	ctx, cancel := context.WithTimeout(m.ctx, m.timeoutFactor(out.outbound)*m.urlTestTimeout)
 	defer cancel()
-	info, _, err := ipinfo.GetIpInfo(m.logger, ctx, out.outbound, m.ipInfoURL)
-	if err != nil {
-		m.logger.Info("MONITORING IP of ", tag, ": unknown: ", err)
-		return nil
-	}
+	info := m.exitIPs.lookup(ctx, adapter.ServerAddress(m.outboundManager, tag), func() *ipinfo.IpInfo {
+		info, _, err := ipinfo.GetIpInfo(m.logger, ctx, out.outbound, m.ipInfoURL)
+		if err != nil {
+			m.logger.Info("MONITORING IP of ", tag, ": unknown: ", err)
+			return nil
+		}
+		return info
+	})
 	if info == nil {
 		m.logger.Info("MONITORING IP of ", tag, ": unknown")
 		return nil

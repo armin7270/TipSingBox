@@ -245,3 +245,48 @@ func TestH_BalancerNeverClosesForSpeed(t *testing.T) {
 		requireClosed(t, early, "its test failed")
 	}
 }
+
+// With switch_confirmations, one fast ping does not move the selection: the challenger must
+// beat the selected member by more than the tolerance in that many consecutive measurements.
+// The same measurement reported again does not count twice, a measurement the selected member
+// wins forgets the streak, and a dead selected member is still left at once.
+func TestH_BalancerLowestDelaySwitchConfirmations(t *testing.T) {
+	at := func(delay uint16, sec int) *adapter.URLTestHistory {
+		return &adapter.URLTestHistory{Delay: delay, Time: time.Unix(int64(sec), 0)}
+	}
+	s := NewLowestDelay(outs(newFake("a"), newFake("b")), option.BalancerOutboundOptions{
+		Tolerance: 30, ToleranceRatio: 0.15, SwitchConfirmations: 2,
+	})
+	require.False(t, s.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": at(300, 1), "b": at(290, 1)}))
+	require.Equal(t, "a", s.Now())
+	// b is faster by more than 15% and 30 ms once: jitter, the selection stays
+	require.False(t, s.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": at(300, 1), "b": at(200, 2)}))
+	require.Equal(t, "a", s.Now())
+	// the same measurement again does not count twice
+	require.False(t, s.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": at(300, 1), "b": at(200, 2)}))
+	require.Equal(t, "a", s.Now())
+	// a second consecutive measurement that wins takes the selection
+	require.True(t, s.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": at(300, 3), "b": at(210, 3)}))
+	require.Equal(t, "b", s.Now())
+
+	// a measurement the selected member wins forgets the streak
+	s = NewLowestDelay(outs(newFake("a"), newFake("b")), option.BalancerOutboundOptions{
+		Tolerance: 30, ToleranceRatio: 0.15, SwitchConfirmations: 2,
+	})
+	s.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": at(300, 1), "b": at(200, 1)})
+	require.Equal(t, "a", s.Now())
+	s.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": at(180, 2), "b": at(200, 2)})
+	s.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": at(300, 3), "b": at(200, 3)})
+	require.Equal(t, "a", s.Now(), "the streak started again after a lost measurement")
+	// a dead selected member is left at once, confirmations or not
+	require.True(t, s.UpdateOutboundsInfo(map[string]*adapter.URLTestHistory{"a": timeout(), "b": at(200, 4)}))
+	require.Equal(t, "b", s.Now())
+}
+
+// min_stay is the option's stay, not the built-in 30 seconds.
+func TestH_BalancerLowestDelayMinStayOption(t *testing.T) {
+	s := NewLowestDelay(outs(newFake("a"), newFake("b")), option.BalancerOutboundOptions{MinStay: 120_000_000_000})
+	require.Equal(t, 120*time.Second, s.stay)
+	s = NewLowestDelay(outs(newFake("a"), newFake("b")), option.BalancerOutboundOptions{})
+	require.Equal(t, minStay, s.stay, "unset keeps the default")
+}

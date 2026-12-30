@@ -54,6 +54,42 @@ func SelectedThreshold(his *adapter.URLTestHistory, tolerance uint16, ratio floa
 // stay: the first real ping that works takes it.
 var minStay = 30 * time.Second // a variable for the tests, which switch at once
 
+// switchStreak is a challenger that has been faster than the selected member by more than the
+// tolerance in count consecutive measurements (option.SwitchConfirmations). last is the time of
+// the measurement last counted, so the same result reported again does not count twice: on a
+// jittery cellular network one fast ping is noise, and the selection hopped between protocols
+// of the same server whose pings differ by less than the jitter.
+type switchStreak struct {
+	tag   string
+	count int
+	last  time.Time
+}
+
+// confirmed records one measurement in which challenger beat the selected member by more than
+// the tolerance, and reports whether it has now done so in confirmations consecutive
+// measurements. A different challenger starts again.
+func (s *LowestDelay) confirmed(network, challenger string, measuredAt time.Time) bool {
+	if s.confirmations <= 1 {
+		return true
+	}
+	streak := s.streak[network]
+	if streak == nil || streak.tag != challenger {
+		streak = &switchStreak{tag: challenger}
+		s.streak[network] = streak
+	}
+	if measuredAt.After(streak.last) {
+		streak.count++
+		streak.last = measuredAt
+	}
+	return streak.count >= s.confirmations
+}
+
+// forgetStreak drops the challenger streak of a network: the selected member won a measurement,
+// or the selection moved.
+func (s *LowestDelay) forgetStreak(network string) {
+	delete(s.streak, network)
+}
+
 // Rank orders members by their results, as lowest-delay does: a real ping that works, then a
 // cached one (its delay plus a penalty), then TimeoutDelay for none or a failed one.
 func Rank(his *adapter.URLTestHistory) uint16 {
