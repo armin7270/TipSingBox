@@ -160,7 +160,7 @@ func (c *CacheFile) SetDisableExpire(disableExpire bool) {
 func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
-		err := c.start()
+		err := c.start(scope.Context()) //H
 		if err != nil {
 			return err
 		}
@@ -209,34 +209,14 @@ func (c *CacheFile) startCacheCleanup(ctx context.Context) {
 	}
 }
 
-func (c *CacheFile) start() error {
+func (c *CacheFile) start(ctx context.Context) error { //H
 	const fileMode = 0o666
 	cacheFile, err := filemanager.OpenFile(c.ctx, c.path, os.O_RDWR|os.O_CREATE, fileMode)
 	if err != nil {
 		return err
 	}
 	cacheFile.Close()
-	var db *bbolt.DB
-	for range 10 {
-		db, err = bbolt.Open(c.path, fileMode, &databaseOptions)
-		if err == nil {
-			err = checkDatabase(db)
-			if err == nil {
-				break
-			}
-			db.Close()
-		} else if errors.Is(err, bboltErrors.ErrTimeout) {
-			continue
-		} else if !E.IsMulti(err, bboltErrors.ErrInvalid, bboltErrors.ErrChecksum, bboltErrors.ErrVersionMismatch) {
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		c.logger.Error("database corrupted: ", err, ": resetting")
-		rmErr := filemanager.Remove(c.ctx, c.path)
-		if rmErr != nil {
-			return E.Errors(err, E.Cause(rmErr, "reset database"))
-		}
-	}
+	db, err := c.openDatabase(ctx, fileMode) //H: waits for the lock in slices, giving up with the start
 	if err != nil {
 		return err
 	}

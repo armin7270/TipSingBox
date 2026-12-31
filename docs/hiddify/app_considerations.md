@@ -516,6 +516,11 @@ do about it. Items marked **Required** break or misbehave until they are handled
   file. Keep `experimental.cache_file` enabled, with `store_warp_config` and `store_masque_config`
   where wanted; without the cache file, every start registers a new WARP/MASQUE device and scans
   from scratch.
+- **Cache file open gives up with its start.** Opening the cache database now checks the
+  start's context while it waits for the file lock, so an interrupted start returns
+  promptly with a context error instead of holding or awaiting the lock for about ten
+  seconds. hiddify-core should still not start a new instance over one it left behind
+  without waiting for that instance to close: other start steps may not listen either.
 - **Linux sleep and wake.** On desktop Linux the core now pauses and resets the network around a
   sleep by itself, from systemd-logind's `PrepareForSleep` on the system D-Bus, as it does on
   Windows. The app need not restart the core after a wake; a core that cannot reach the system bus
