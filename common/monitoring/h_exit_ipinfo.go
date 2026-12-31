@@ -2,7 +2,6 @@ package monitoring
 
 import (
 	"context"
-	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/hiddify/ipinfo"
@@ -11,41 +10,26 @@ import (
 // exitIpInfos is what this run learned of each exit, by the server address of the outbound
 // that was asked through: the protocols of one panel server share an exit, and each of them
 // asking the IP info service separately earned a 429 for a display value. One lookup per
-// server address, through a proxy, never direct; a failed lookup is forgotten.
+// server address, through a proxy, never direct; a failed lookup cools down before the next
+// one (h_ipinfo_negative.go). An outbound with no single server (a chain) is keyed by its tag.
 type exitIpInfos struct {
-	access   sync.Mutex
-	byServer map[string]*serverIpInfoLookup
+	ipInfoLookups[string]
 }
 
-func (s *exitIpInfos) lookup(ctx context.Context, server string, look func() *ipinfo.IpInfo) *ipinfo.IpInfo {
-	if server == "" {
-		return look()
+func exitIpKey(tag, server string) string {
+	if server != "" {
+		return server
 	}
-	s.access.Lock()
-	if s.byServer == nil {
-		s.byServer = make(map[string]*serverIpInfoLookup)
-	}
-	if running, found := s.byServer[server]; found {
-		s.access.Unlock()
-		select {
-		case <-running.done:
-			return running.info
-		case <-ctx.Done():
-			return nil
-		}
-	}
-	running := &serverIpInfoLookup{done: make(chan struct{})}
-	s.byServer[server] = running
-	s.access.Unlock()
+	return "\x00" + tag // no server address contains a NUL
+}
 
-	running.info = look()
-	if running.info == nil {
-		s.access.Lock()
-		delete(s.byServer, server)
-		s.access.Unlock()
-	}
-	close(running.done)
-	return running.info
+func (s *exitIpInfos) lookup(ctx context.Context, tag, server string, look func() (*ipinfo.IpInfo, bool)) *ipinfo.IpInfo {
+	key := exitIpKey(tag, server)
+	return s.ipInfoLookups.lookup(ctx, "exit\x00"+key, key, look)
+}
+
+func (s *exitIpInfos) coolingDown(tag, server string) bool {
+	return s.ipInfoLookups.coolingDown("exit\x00" + exitIpKey(tag, server))
 }
 
 // ipLookupSlots is how many exit IP lookups run at once. Each is a handshake through a proxy;
@@ -63,12 +47,18 @@ const ipLookupSlots = 4
 // list, the proxies behind it waited in the queue.
 //
 // One lookup per outbound at a time: a test that answers while one runs starts none. A lookup
-// that fails leaves the IP info as it was, still due, and the next working test looks it up.
+// that fails leaves the IP info as it was, still due, but cooling down: the next working test
+// looks it up only once the cooldown is over (h_ipinfo_negative.go), so a hot reload or a
+// restart does not ask a rate-limiting service again at once.
 //
 // hold is the test's hold of the outbound (adapter.AcquireOutbound), which learnIpInfo takes
 // over and lets go: a lazy outbound stays for the lookup as one use with the test, not a second,
 // and is not let go between them, so the lookup never creates it again.
 func (m *OutboundMonitoring) learnIpInfo(tag string, out *outboundState, due bool, hold func()) {
+	if due && m.exitIPs.coolingDown(tag, adapter.ServerAddress(m.outboundManager, tag)) {
+		m.logger.Debug("MONITORING IP of ", tag, ": lookup cooling down after a failure")
+		due = false // the server's IP info below is still learned; only the exit waits
+	}
 	if !due {
 		m.learnServerIpInfo(tag, out, nil) // holds it on its own, before the test lets it go
 		hold()
@@ -108,13 +98,13 @@ func (m *OutboundMonitoring) lookUpExit(tag string, out *outboundState) *ipinfo.
 	}
 	ctx, cancel := context.WithTimeout(m.ctx, m.timeoutFactor(out.outbound)*m.urlTestTimeout)
 	defer cancel()
-	info := m.exitIPs.lookup(ctx, adapter.ServerAddress(m.outboundManager, tag), func() *ipinfo.IpInfo {
+	info := m.exitIPs.lookup(ctx, tag, adapter.ServerAddress(m.outboundManager, tag), func() (*ipinfo.IpInfo, bool) {
 		info, _, err := ipinfo.GetIpInfo(m.logger, ctx, out.outbound, m.ipInfoURL)
 		if err != nil {
 			m.logger.Info("MONITORING IP of ", tag, ": unknown: ", err)
-			return nil
+			return nil, m.ctx.Err() == nil // cut short by the monitoring closing is no failure
 		}
-		return info
+		return info, false
 	})
 	if info == nil {
 		m.logger.Info("MONITORING IP of ", tag, ": unknown")

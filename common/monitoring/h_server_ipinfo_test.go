@@ -130,7 +130,7 @@ func TestH_MonitoringServerIpInfo(t *testing.T) {
 }
 
 // TestH_MonitoringServerIpInfoLookupOnce: those who ask while a server's lookup runs get its
-// answer; a failed lookup is forgotten and asked again.
+// answer; a failed lookup cools down and is not asked again at once (h_ipinfo_negative.go).
 func TestH_MonitoringServerIpInfoLookupOnce(t *testing.T) {
 	var s serverIpInfos
 	ip := mustAddr("203.0.113.5")
@@ -139,10 +139,10 @@ func TestH_MonitoringServerIpInfoLookupOnce(t *testing.T) {
 	results := make(chan *ipinfo.IpInfo, 3)
 	for range 3 {
 		go func() {
-			results <- s.lookup(context.Background(), ip, func() *ipinfo.IpInfo {
+			results <- s.lookup(context.Background(), ip, func() (*ipinfo.IpInfo, bool) {
 				calls.Add(1)
 				<-release
-				return &ipinfo.IpInfo{IP: "203.0.113.5", CountryCode: "SE"}
+				return &ipinfo.IpInfo{IP: "203.0.113.5", CountryCode: "SE"}, false
 			})
 		}()
 	}
@@ -154,9 +154,11 @@ func TestH_MonitoringServerIpInfoLookupOnce(t *testing.T) {
 	require.Equal(t, int32(1), calls.Load())
 
 	other := mustAddr("203.0.113.6")
-	require.Nil(t, s.lookup(context.Background(), other, func() *ipinfo.IpInfo { return nil }))
-	got := s.lookup(context.Background(), other, func() *ipinfo.IpInfo { return &ipinfo.IpInfo{CountryCode: "DE"} })
-	require.Equal(t, "DE", got.CountryCode, "a failed lookup is asked again")
+	require.Nil(t, s.lookup(context.Background(), other, func() (*ipinfo.IpInfo, bool) { return nil, true }))
+	got := s.lookup(context.Background(), other, func() (*ipinfo.IpInfo, bool) {
+		return &ipinfo.IpInfo{CountryCode: "DE"}, false
+	})
+	require.Nil(t, got, "a failed lookup was asked again during its cooldown")
 }
 
 func mustAddr(s string) netip.Addr { return netip.MustParseAddr(s) }

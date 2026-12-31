@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
@@ -21,10 +20,10 @@ import (
 // network the device is on nor the provider learns which servers it uses.
 
 // serverIpInfos is what this run learned of each server IP: many proxies of a profile share a
-// server, which is looked up once.
+// server, which is looked up once. A failed lookup cools down before the next one
+// (h_ipinfo_negative.go), as the exit's does.
 type serverIpInfos struct {
-	access sync.Mutex
-	byIP   map[netip.Addr]*serverIpInfoLookup
+	ipInfoLookups[netip.Addr]
 }
 
 type serverIpInfoLookup struct {
@@ -32,35 +31,8 @@ type serverIpInfoLookup struct {
 	info *ipinfo.IpInfo // nil when the lookup failed
 }
 
-// lookup is the IP info of ip: of an earlier lookup of this run, of one running now, or of
-// look, which runs once for all who ask meanwhile. A failed lookup is forgotten, so the next test
-// asks again.
-func (s *serverIpInfos) lookup(ctx context.Context, ip netip.Addr, look func() *ipinfo.IpInfo) *ipinfo.IpInfo {
-	s.access.Lock()
-	if s.byIP == nil {
-		s.byIP = make(map[netip.Addr]*serverIpInfoLookup)
-	}
-	if running, found := s.byIP[ip]; found {
-		s.access.Unlock()
-		select {
-		case <-running.done:
-			return running.info
-		case <-ctx.Done():
-			return nil
-		}
-	}
-	running := &serverIpInfoLookup{done: make(chan struct{})}
-	s.byIP[ip] = running
-	s.access.Unlock()
-
-	running.info = look()
-	if running.info == nil {
-		s.access.Lock()
-		delete(s.byIP, ip)
-		s.access.Unlock()
-	}
-	close(running.done)
-	return running.info
+func (s *serverIpInfos) lookup(ctx context.Context, ip netip.Addr, look func() (*ipinfo.IpInfo, bool)) *ipinfo.IpInfo {
+	return s.ipInfoLookups.lookup(ctx, "server\x00"+ip.String(), ip, look)
 }
 
 // serverIpInfoOf is the IP info of the server the outbound tagged tag connects to, when the
@@ -103,13 +75,13 @@ func (m *OutboundMonitoring) serverIpInfoOf(ctx context.Context, tag string, det
 			return &same
 		}
 	}
-	return m.serverIPs.lookup(ctx, ip, func() *ipinfo.IpInfo {
+	return m.serverIPs.lookup(ctx, ip, func() (*ipinfo.IpInfo, bool) {
 		info, err := ipinfo.LookupIP(m.logger, ctx, detour, ip)
 		if err != nil {
 			m.logger.Warn("MONITORING server IP info of ", tag, ": ", err)
-			return nil
+			return nil, m.ctx.Err() == nil // cut short by the monitoring closing is no failure
 		}
-		return info
+		return info, false
 	})
 }
 

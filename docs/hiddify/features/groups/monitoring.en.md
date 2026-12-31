@@ -109,7 +109,10 @@ It does not. It finds out which outbounds work, so groups can avoid the blocked 
   that follows it, which can take as long again, runs apart from the test, so neither the test's
   worker nor the groups wait for it, and brings the IP information when it is done. At most 4
   lookups run at once, and one per outbound: a test that answers while its lookup runs starts no
-  other. A failed lookup leaves the IP information as it was, and the next working test asks again.
+  other. A failed lookup leaves the IP information as it was and cools down before it is asked
+  again: 3 minutes, then 6, 12, ... up to an hour, so a service that rate-limits (429) is not
+  walked through its providers at every test, hot reload or restart. The cooldown is kept in the
+  process, so rebuilding the monitoring does not make a failed lookup due again at once.
 - When the network changes, every outbound is tested again 2 seconds after the last change.
   A test broken by the network reset runs again.
 - When a cycle's test of an outbound that worked fails while a [balancer](balancer.en.md) has open
@@ -189,8 +192,8 @@ through the outbound itself. The answer is `URLTestHistory.ServerIpInfo`, beside
 
 - It runs after the test, apart from it: the delay and the exit show as soon as they are known.
 - A server is looked up once per run, however many outbounds share it. A server that is its own
-  exit takes the exit's information, without a request. A failed lookup is asked again at the
-  next working test.
+  exit takes the exit's information, without a request. A failed lookup cools down like the
+  exit's, before it is asked again.
 - An answer counts only when it has a country and is about the IP asked: a service that ignores
   the IP in its URL answers for the exit.
 - A server on the device or the local network, and an outbound without a single server (a group,
