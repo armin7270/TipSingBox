@@ -49,7 +49,7 @@ type Outbound struct {
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VMessOutboundOptions) (adapter.Outbound, error) {
-	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
+	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain() || options.Transport.DownloadServerIsDomain()) //H
 	if err != nil {
 		return nil, err
 	}
@@ -107,9 +107,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if security == "" {
 		security = "auto"
 	}
-	if security == "auto" && outbound.tlsConfig != nil {
-		security = "zero"
-	}
+	// H: auto was zero over TLS, which Xray's servers refuse from v26.12.22 on. auto works with all. //H
+	security = hSecurity(logger, security) //H
 	client, err := vmess.NewClient(options.UUID, security, options.AlterId, clientOptions...)
 	if err != nil {
 		return nil, err

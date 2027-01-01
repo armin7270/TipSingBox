@@ -1,12 +1,16 @@
 package xhttp
 
 import (
-	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/common/xray/net"
 	"github.com/sagernet/sing-box/common/xray/signal/done"
 )
+
+// hSessionTimeout is how long a session waits for its download. A variable for the tests. //H
+var hSessionTimeout = 30 * time.Second
 
 type httpSession struct {
 	uploadQueue *uploadQueue
@@ -15,19 +19,8 @@ type httpSession struct {
 	// after the client connects, this becomes "done" and the session lives as
 	// long as the GET request.
 	isFullyConnected *done.Instance
-}
-
-func parseXForwardedFor(header http.Header) []net.Address {
-	xff := header.Get("X-Forwarded-For")
-	if xff == "" {
-		return nil
-	}
-	list := strings.Split(xff, ",")
-	addrs := make([]net.Address, 0, len(list))
-	for _, proxy := range list {
-		addrs = append(addrs, net.ParseAddress(proxy))
-	}
-	return addrs
+	hReaper          *time.Timer //H: ends the session unless the client connects
+	downloadBound    atomic.Bool // one GET only reads the upload queue
 }
 
 func isValidHTTPHost(request string, config string) bool {

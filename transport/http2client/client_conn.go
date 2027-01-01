@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/hiddify/h2window" //H
+	mux "github.com/sagernet/sing-mux"              //H
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/pipe"
 	"github.com/sagernet/sing/common/x/list"
@@ -51,11 +53,14 @@ type clientConn struct {
 
 	pingTimer   *time.Timer
 	pingPending bool
+
+	silence *mux.HSilence //H: see h_silence.go
+	tunnel  hTunnelWatch  //H: see h_tunnel_ping.go
 }
 
 func newClientConn(conn net.Conn, config Config, closeIdle *atomic.Bool) *clientConn {
 	cc := &clientConn{
-		conn:          conn,
+		conn:          h2window.NewConn(conn), //H: a slow download held 4 MB
 		config:        config,
 		done:          make(chan struct{}),
 		settings:      make(chan struct{}),
@@ -65,7 +70,8 @@ func newClientConn(conn net.Conn, config Config, closeIdle *atomic.Bool) *client
 		streams:       make(map[uint32]*StreamConn),
 		initialSend:   initialWindow,
 		sendWindow:    initialWindow,
-		receiveWindow: receiveWindow{available: int(config.ConnectionReceiveWindow)},
+		receiveWindow: config.hWindow(config.ConnectionReceiveWindow), //H
+		silence:       mux.NewHSilence(),                              //H
 	}
 	cc.writeReady.L = &cc.access
 	cc.controlSpace.L = &cc.access
@@ -76,6 +82,7 @@ func newClientConn(conn net.Conn, config Config, closeIdle *atomic.Bool) *client
 	}
 	go cc.writeLoop()
 	go cc.readLoop()
+	go cc.hExpectSettings(hSettingsTimeout) //H
 	return cc
 }
 
@@ -111,6 +118,9 @@ func (cc *clientConn) state(extended bool) connState {
 	if cc.err != nil || cc.draining {
 		return connUnavailable
 	}
+	if cc.hRetireSilent() { //H
+		return connUnavailable //H
+	} //H
 	if !cc.rotateAt.IsZero() && !time.Now().Before(cc.rotateAt) {
 		cc.draining = true
 		cc.writeReady.Signal()
@@ -141,7 +151,7 @@ func (cc *clientConn) openStream(request Request, keep bool) (*StreamConn, error
 		id:            cc.nextID,
 		keepSession:   keep,
 		sendWindow:    cc.initialSend,
-		receiveWindow: receiveWindow{available: int(cc.config.StreamReceiveWindow)},
+		receiveWindow: cc.config.hStreamWindow(), //H
 		response:      make(chan struct{}),
 		readable:      make(chan struct{}, 1),
 		written:       make(chan writeResult, 1),
@@ -151,7 +161,11 @@ func (cc *clientConn) openStream(request Request, keep bool) (*StreamConn, error
 	if cc.nextID == 1 && cc.config.ConnectionRotationInterval > 0 {
 		cc.rotateAt = time.Now().Add(cc.config.ConnectionRotationInterval)
 	}
+	request.hAlone = len(cc.streams) == 0 //H
+	stream.tunnel = request.HTunnel       //H
 	cc.streams[stream.id] = stream
+	stream.hOpened() //H
+	cc.hWakePing()   //H
 	cc.nextID += 2
 	if cc.nextID > math.MaxInt32 {
 		cc.draining = true
@@ -169,6 +183,10 @@ func (cc *clientConn) ping() {
 		cc.access.Unlock()
 		return
 	}
+	if cc.config.HPingOnlyWithStreams && len(cc.streams) == 0 && !cc.pingPending { //H
+		cc.access.Unlock() //H
+		return             //H
+	} //H
 	if cc.pingPending {
 		cc.access.Unlock()
 		cc.close(os.ErrDeadlineExceeded)

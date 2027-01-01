@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/common/badhttp"
 	"github.com/sagernet/sing-box/common/grpcname" //H
 	"github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/hiddify/h2window" //H
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/v2rayhttp"
@@ -32,16 +33,19 @@ type Server struct {
 	handler    adapter.V2RayServerTransportHandler
 	httpServer *http.Server
 	path       string
+	hMultiPath string //H: of Xray's multi mode, "" for none
 }
 
 func NewServer(ctx context.Context, logger logger.ContextLogger, options option.V2RayGRPCOptions, tlsConfig tls.ServerConfig, handler adapter.V2RayServerTransportHandler) (*Server, error) {
 	server := &Server{
-		tlsConfig: tlsConfig,
-		logger:    logger,
-		handler:   handler,
-		path:      grpcname.UnescapedPath(options.ServiceName), //H: Xray's custom paths; compared with the decoded request path
+		tlsConfig:  tlsConfig,
+		logger:     logger,
+		handler:    handler,
+		path:       grpcname.UnescapedPath(options.ServiceName),      //H: Xray's custom paths; compared with the decoded request path
+		hMultiPath: grpcname.UnescapedMultiPath(options.ServiceName), //H
 	}
 	server.httpServer = &http.Server{
+		HTTP2:       h2window.ServerConfig(nil), //H
 		Handler:     server,
 		IdleTimeout: time.Duration(options.IdleTimeout),
 		BaseContext: func(net.Listener) context.Context {
@@ -56,7 +60,7 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 }
 
 func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	if request.URL.Path != s.path {
+	if request.URL.Path != s.path && (s.hMultiPath == "" || request.URL.Path != s.hMultiPath) { //H
 		s.invalidRequest(writer, request, http.StatusNotFound, E.New("bad path: ", request.URL.Path))
 		return
 	}
@@ -72,7 +76,7 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("TE", "trailers")
 	writer.WriteHeader(http.StatusOK)
 	done := make(chan struct{})
-	conn := v2rayhttp.NewHTTP2Wrapper(newGunConn(&v2rayhttp.ServerHTTPConn{
+	conn := v2rayhttp.NewHTTP2Wrapper(request.Context(), newGunConn(&v2rayhttp.ServerHTTPConn{
 		HTTP2Conn:  v2rayhttp.NewHTTPConn(request.Body, writer),
 		Controller: http.NewResponseController(writer),
 	}))

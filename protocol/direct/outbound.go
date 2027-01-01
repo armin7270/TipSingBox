@@ -59,7 +59,7 @@ type Outbound struct {
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.DirectOutboundOptions) (adapter.Outbound, error) {
 	options.UDPFragmentDefault = true
-	if options.Detour != "" {
+	if options.Detour.Tag != "" {
 		return nil, E.New("`detour` is not supported in direct context")
 	}
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
@@ -201,6 +201,10 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	if err != nil {
 		return nil, err
 	}
+	if hSourcePortCollides(conn, metadata.Source) { //H
+		defer conn.Close()                             //H: held while the next one is opened
+		return h.dialer.ListenPacket(ctx, destination) //H
+	} //H
 	return conn, nil
 }
 
@@ -216,6 +220,13 @@ func (h *Outbound) ListenPacketWithDestination(ctx context.Context, destination 
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
+	if hSourcePortCollides(conn, metadata.Source) { //H
+		defer conn.Close()                                                                     //H: held while the next one is opened
+		conn, destinationAddress, err = h.dialer.ListenPacketWithDestination(ctx, destination) //H
+		if err != nil {                                                                        //H
+			return nil, netip.Addr{}, err //H
+		} //H
+	} //H
 	packetConn := iponly.NewPacketConn(h.logger, conn)
 	if destinationAddress.IsValid() && !metadata.UDPDisableDomainUnmapping {
 		return bufio.NewNATPacketConn(packetConn, M.SocksaddrFrom(destinationAddress, destination.Port), destination), netip.Addr{}, nil
@@ -302,6 +313,13 @@ func (h *Outbound) ListenSerialNetworkPacket(ctx context.Context, destination M.
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
+	if hSourcePortCollides(conn, metadata.Source) { //H
+		defer conn.Close()                                                                                                      //H: held while the next one is opened
+		conn, newDestination, err = h.dialer.ListenSerialNetworkPacket(ctx, destination, destinationAddresses, networkStrategy) //H
+		if err != nil {                                                                                                         //H
+			return nil, netip.Addr{}, err //H
+		} //H
+	} //H
 	return iponly.NewPacketConn(h.logger, conn), newDestination, nil
 }
 

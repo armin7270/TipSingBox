@@ -3,11 +3,14 @@ package transport
 import (
 	"context"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/hiddify/rating"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -30,16 +33,60 @@ const defaultSequentialMemberFloor = 2 * time.Second
 // bounded share of the query's time, so one that hangs cannot spend the whole of it: before, a
 // TCP server whose port was black-holed took the full DNS timeout and the query failed without
 // the servers behind it ever being asked.
+//
+// The servers in lastResort are left out of it: they come after all the others whatever happened, and
+// what they answer is not kept long (keepLastResort).
 type groupSequential struct {
 	memberTimeout time.Duration
+	lastResort    []string
+	lastResortTTL time.Duration
+	detourDials   sync.Map // server tag -> *dialer.DetourDials, of all queries
 
 	scores     rating.Table[string]
 	generation atomic.Uint32 // counts the resets: a query of the network before teaches nothing
 }
 
 func newGroupSequential(options option.GroupDNSServerOptions) *groupSequential {
+	ttl := time.Duration(options.LastResortTTL)
+	if ttl <= 0 {
+		ttl = defaultLastResortTTL
+	}
 	return &groupSequential{
 		memberTimeout: time.Duration(options.MemberTimeout),
+		lastResort:    options.LastResort,
+		lastResortTTL: ttl,
+	}
+}
+
+// defaultLastResortTTL is how long an answer of a last resort server is kept: long enough that a network
+// where only that server works does not ask the silent ones for every connection, short enough that a
+// wrong answer (a login page's, a filter's) goes by itself.
+const defaultLastResortTTL = 5 * time.Minute
+
+func checkLastResort(options option.GroupDNSServerOptions) error {
+	if len(options.LastResort) == 0 {
+		return nil
+	}
+	if options.Mode != C.DNSGroupModeSequential {
+		return E.New("last_resort needs the group mode ", C.DNSGroupModeSequential)
+	}
+	for _, tag := range options.LastResort {
+		if !slices.Contains(options.Servers, tag) {
+			return E.New("last_resort server is not one of the group's servers: ", tag)
+		}
+	}
+	return nil
+}
+
+func (s *groupSequential) isLastResort(tag string) bool {
+	return slices.Contains(s.lastResort, tag)
+}
+
+// keepLastResort bounds how long the answer to the query of ctx is kept when it is one of a last resort
+// server, tag. An answer without an address too: that is a wrong one's other form.
+func (s *groupSequential) keepLastResort(ctx context.Context, tag string, outcome groupOutcome) {
+	if outcome != groupFailed && s.isLastResort(tag) {
+		dns.KeepAnswerFor(ctx, s.lastResortTTL)
 	}
 }
 
@@ -52,7 +99,19 @@ func (s *groupSequential) reset() {
 // listed, so every server is still asked when the ones before it fail. The order is not drawn at
 // random (rating.Order): each server asked in vain delays the answer.
 func (s *groupSequential) order(tags []string) []string {
-	return s.scores.Sort(tags)
+	sorted := s.scores.Sort(tags)
+	if len(s.lastResort) == 0 {
+		return sorted
+	}
+	order := make([]string, 0, len(sorted))
+	for _, last := range []bool{false, true} {
+		for _, tag := range sorted {
+			if s.isLastResort(tag) == last {
+				order = append(order, tag)
+			}
+		}
+	}
+	return order
 }
 
 // record scores a query: answered is the server whose answer was used, "" when none answered;
@@ -63,7 +122,7 @@ func (s *groupSequential) order(tags []string) []string {
 // user's own DNS server until the network changed). The failed servers still lose their point.
 // Servers that answered without an address do not move.
 func (s *groupSequential) record(answered string, failed []string, passedOver bool) {
-	if answered == "" {
+	if answered == "" || s.isLastResort(answered) {
 		return
 	}
 	if passedOver {
@@ -129,15 +188,20 @@ func (s *groupSequential) score(tag string) int {
 // budget is how long the next server is waited for, with left servers still to ask: member_timeout
 // when set, else the time left shared among them, at least the floor; never past the deadline.
 func (s *groupSequential) budget(ctx context.Context, left int) time.Duration {
-	remaining := C.DNSTimeout
-	if deadline, loaded := ctx.Deadline(); loaded {
-		remaining = time.Until(deadline)
-	}
+	remaining := timeLeft(ctx)
 	budget := s.memberTimeout
 	if budget <= 0 {
 		budget = max(remaining/time.Duration(max(left, 1)), defaultSequentialMemberFloor)
 	}
 	return min(budget, remaining)
+}
+
+// timeLeft is how long the query of ctx may still take.
+func timeLeft(ctx context.Context) time.Duration {
+	if deadline, loaded := ctx.Deadline(); loaded {
+		return time.Until(deadline)
+	}
+	return C.DNSTimeout
 }
 
 func (t *GroupTransport) exchangeSequential(ctx context.Context, transportManager adapter.DNSTransportManager, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
@@ -185,6 +249,7 @@ func (t *GroupTransport) exchangeSequential(ctx context.Context, transportManage
 	}
 	hedge := time.NewTimer(0)
 	defer hedge.Stop()
+	var connecting <-chan struct{} // closes when the detour of the server asked is connected
 	for len(query.asked) < len(order) || query.running > 0 {
 		var next <-chan time.Time
 		if len(query.asked) < len(order) {
@@ -195,8 +260,16 @@ func (t *GroupTransport) exchangeSequential(ctx context.Context, transportManage
 			finish(func() { t.finishCanceled(ctx, &collector, callback) })
 			return
 		case <-next:
+			var wait time.Duration
+			if connecting, wait = query.connecting(ctx); wait > 0 {
+				hedge.Reset(wait)
+				continue
+			}
 			query.ask(ctx)
-			hedge.Reset(sequentialHedgeDelay)
+			hedge.Reset(query.hedgeDelay(ctx))
+		case <-connecting:
+			connecting = nil
+			hedge.Reset(query.hedgeDelay(ctx)) // the server itself is waited for from now on
 		case result := <-query.results:
 			query.running--
 			if result.err != nil && ctx.Err() != nil {
@@ -205,11 +278,13 @@ func (t *GroupTransport) exchangeSequential(ctx context.Context, transportManage
 			}
 			response, outcome := collector.classify(ctx, result.groupResult, false)
 			query.settle(result.index, outcome)
+			t.sequential.keepLastResort(ctx, result.tag, outcome)
 			if outcome == groupAccepted {
 				finish(func() { callback(response, nil) })
 				return
 			}
 			if query.running == 0 {
+				connecting = nil
 				hedge.Reset(0) // nothing to wait for: the next server at once
 			}
 		}
@@ -223,6 +298,20 @@ func (t *GroupTransport) exchangeSequential(ctx context.Context, transportManage
 // seconds (its UDP, TCP and TLS), more than the five a URL test has, so the address behind it was
 // never asked and every proxy given by name failed.
 const sequentialHedgeDelay = 500 * time.Millisecond
+
+// hedgeDelay is how long the server asked last is waited for: sequentialHedgeDelay, or behind a DNS
+// tunnel an even share of the time left, at least the floor. Such a tunnel carries some forty bytes in
+// a query, and a TLS hello takes forty queries: half a second apart, one lookup opened up to seven
+// connections, five of them with a hello, before the first could answer. The lookups of a phone's apps
+// filled the tunnel with these, so none was answered, the group never learnt which server works, and
+// nothing else got through either (hiddify-app#3136).
+func (q *sequentialQuery) hedgeDelay(ctx context.Context) time.Duration {
+	asked := len(q.asked)
+	if !q.group.overDNSTunnel(q.detours(q.order[asked-1])) {
+		return sequentialHedgeDelay
+	}
+	return max(timeLeft(ctx)/time.Duration(len(q.order)-asked+1), defaultSequentialMemberFloor)
+}
 
 type sequentialState uint8
 
@@ -248,16 +337,28 @@ type sequentialQuery struct {
 	results          chan sequentialResult
 	asked            []sequentialState
 	cancels          []context.CancelFunc
+	dials            []*dialer.DetourDials
+	holdsUntil       []time.Time // until when a server still connecting holds the next one back
 	running          int
 	passedOver       []bool // by server, see groupSequential.record
 }
 
 // ask asks the next server. It has its share of the time, and is not cancelled with the query: how
-// it ends is what the group learns, see learn.
+// it ends is what the group learns, see learn. Behind a DNS tunnel it has all the time left, unless
+// member_timeout is set: a share, two seconds of ten, ended the TLS handshake with a DoH server half
+// way, and the next lookup began it again.
 func (q *sequentialQuery) ask(ctx context.Context) {
 	index := len(q.asked)
 	tag := q.order[index]
-	memberContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), q.group.sequential.budget(ctx, len(q.order)-index))
+	share := q.group.sequential.budget(ctx, len(q.order)-index)
+	timeout := share
+	if q.group.sequential.memberTimeout <= 0 && q.group.overDNSTunnel(q.detours(tag)) {
+		timeout = timeLeft(ctx)
+	}
+	q.holdsUntil = append(q.holdsUntil, time.Now().Add(share))
+	memberContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	memberContext, dials := dialer.ContextWithDetourDials(memberContext, q.group.sequential.dials(tag))
+	q.dials = append(q.dials, dials)
 	q.asked = append(q.asked, sequentialAsked)
 	q.cancels = append(q.cancels, cancel)
 	q.running++
@@ -336,4 +437,83 @@ func (q *sequentialQuery) learn(generation uint32) {
 		}
 	}
 	q.group.sequential.record(q.order[winner], failed, onlySlow)
+}
+
+func (s *groupSequential) dials(tag string) *dialer.DetourDials {
+	dials, _ := s.detourDials.LoadOrStore(tag, new(dialer.DetourDials))
+	return dials.(*dialer.DetourDials)
+}
+
+// connecting tells whether a server asked is still being reached through its detour: it returns a
+// channel that closes when it is, and how long that is waited for at most, or nil and how much of
+// hedgeDelay is left since it was. No server behind an outbound answers before that outbound has
+// connected, so asking the next one through the same outbound only adds a handshake. With a proxy far
+// away or slow to answer, each lookup opened up to nine connections to the proxy's server at once,
+// which some networks block (hiddify-app #3041). A next server with another detour is not held back,
+// nor one behind a direct outbound, whose dial hangs on a blocked address of the server itself. The
+// wait is bounded by the share of the server asked.
+func (q *sequentialQuery) connecting(ctx context.Context) (<-chan struct{}, time.Duration) {
+	next := q.detours(q.order[len(q.asked)])
+	var wait time.Duration
+	for index, state := range q.asked {
+		if state != sequentialAsked || !slices.Equal(q.detours(q.order[index]), next) || q.group.dialsDirectly(next) {
+			continue
+		}
+		running, endedAt := q.dials[index].State()
+		if running == nil && endedAt.IsZero() {
+			// no dial of its own: it may wait for one of another query, on a shared connection
+			running, _ = q.group.sequential.dials(q.order[index]).State()
+		}
+		if running != nil {
+			if held := time.Until(q.holdsUntil[index]); held > 0 {
+				return running, held
+			}
+			continue
+		}
+		if !endedAt.IsZero() {
+			wait = max(wait, q.hedgeDelay(ctx)-time.Since(endedAt))
+		}
+	}
+	return nil, wait
+}
+
+func (q *sequentialQuery) detours(tag string) []string {
+	transport, loaded := q.transportManager.Transport(tag)
+	if !loaded {
+		return nil
+	}
+	referrer, isReferrer := transport.(adapter.Referrer)
+	if !isReferrer {
+		return nil
+	}
+	detours, _ := referrer.References()
+	return detours
+}
+
+// dialsDirectly reports whether one of detours uses a direct outbound now.
+func (t *GroupTransport) dialsDirectly(detours []string) bool {
+	outboundManager := service.FromContext[adapter.OutboundManager](t.ctx)
+	if outboundManager == nil {
+		return false
+	}
+	return slices.ContainsFunc(detours, func(detour string) bool {
+		outbound, loaded := outboundManager.Outbound(detour)
+		if !loaded {
+			return false
+		}
+		path := adapter.GroupPath(outbound, N.NetworkTCP)
+		return path[len(path)-1].Type() == C.TypeDirect
+	})
+}
+
+// overDNSTunnel reports whether one of detours goes over a DNS tunnel now.
+func (t *GroupTransport) overDNSTunnel(detours []string) bool {
+	outboundManager := service.FromContext[adapter.OutboundManager](t.ctx)
+	if outboundManager == nil {
+		return false
+	}
+	return slices.ContainsFunc(detours, func(detour string) bool {
+		outbound, loaded := outboundManager.Outbound(detour)
+		return loaded && adapter.OverDNSTunnel(outbound, outboundManager.Outbound)
+	})
 }

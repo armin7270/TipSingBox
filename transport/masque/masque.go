@@ -5,21 +5,22 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
 
-	connectip "github.com/Diniboy1123/connect-ip-go"
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/sing-box/hiddify/h2frame" //H
+	"github.com/sagernet/sing-box/hiddify/quicbbr" //H
+	"github.com/sagernet/sing-box/transport/masque/connectip"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
 	"github.com/yosida95/uritemplate/v3"
-	"golang.org/x/net/http2"
 )
 
 type (
@@ -52,6 +53,7 @@ func ConnectTunnel(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, 
 			}
 			return nil, nil, nil, nil, fmt.Errorf("failed to dial connect-ip over HTTP/2: %w", err)
 		}
+		ipConn.SetAllowAnyRoute(true) //H: WARP announces no routes
 		return nil, nil, ipConn, rsp, nil
 	}
 	quicEndpoint, ok := endpoint.(*net.UDPAddr)
@@ -66,7 +68,7 @@ func ConnectTunnel(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, 
 		return nil, nil, nil, nil, err
 	}
 	udpConn = WholePacketConn(udpConn) //H: a full QUIC packet was cut off through Shadowsocks
-	conn, err := dialQUIC(             //H: a handoff dials with a transport that can add a path (h_handoff.go)
+	conn, err := dialQUIC(             //H: a handoff keeps the connection to move it (h_handoff.go)
 		ctx,
 		bufio.NewBindPacketConn(udpConn, quicEndpoint),
 		tlsConfig,
@@ -81,6 +83,8 @@ func ConnectTunnel(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, 
 		_ = udpConn.Close() //H: the caller gets no conn to close; the refused retries would leak one per try
 		return nil, nil, nil, nil, err
 	}
+	quicbbr.Use(conn)      //H
+	measurePath(ctx, conn) //H: smaller TCP segments over IPv6 until the path is known to be wide (h_narrow_path.go)
 	tr := &http3.Transport{
 		EnableDatagrams: true,
 		AdditionalSettings: map[uint64]uint64{
@@ -93,8 +97,18 @@ func ConnectTunnel(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, 
 		DisableCompression: true,
 	}
 	hconn := tr.NewClientConn(conn)
-	answered := closeUnanswered(ctx, conn) //H: connect-ip-go waits for the answer without the context
-	ipConn, rsp, err := connectip.Dial(ctx, hconn, template, "cf-connect-ip", additionalHeaders, true)
+	request, err := connectip.NewRequest(ctx, template) //H
+	if err != nil {                                     //H
+		_ = tr.Close()                     //H
+		_ = conn.CloseWithError(0, "")     //H
+		return udpConn, nil, nil, nil, err //H
+	} //H
+	request.SetProtocol("cf-connect-ip")           //H
+	request.SetIgnoreExtendedConnect(true)         //H
+	request.SetAllowAnyRoute(true)                 //H: WARP announces no routes
+	maps.Copy(request.Header(), additionalHeaders) //H
+	answered := closeUnanswered(ctx, conn)         //H: connect-ip-go waits for the answer without the context
+	ipConn, rsp, err := connectip.NewClientConn(hconn).Dial(request)
 	err = statusFromResponse(rsp, err)       //H: the answer's status, for IsRejected and the retries
 	if endErr := answered(); endErr != nil { //H: conn is closed, also when the answer came just then
 		err = endErr //H
@@ -107,7 +121,7 @@ func ConnectTunnel(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, 
 		}
 		return udpConn, nil, nil, nil, fmt.Errorf("failed to dial connect-ip: %w", err)
 	}
-	err = ipConn.AdvertiseRoute(ctx, []connectip.IPRoute{
+	err = ipConn.AdvertiseRoute([]connectip.IPRoute{
 		{
 			IPProtocol: 0,
 			StartIP:    netip.AddrFrom4([4]byte{}),
@@ -125,6 +139,8 @@ func ConnectTunnel(ctx context.Context, dialer N.Dialer, tlsConfig aTLS.Config, 
 		},
 	})
 	if err != nil {
+		_ = tr.Close()                                              //H: the QUIC connection stayed open, with its keepalives
+		_ = conn.CloseWithError(0, "connect-ip route not accepted") //H
 		return udpConn, nil, nil, nil, err
 	}
 	return udpConn, tr, ipConn, rsp, nil
@@ -157,8 +173,8 @@ func newHTTP2Client(dialer N.Dialer, baseTLSConfig aTLS.Config, endpoint *net.TC
 		return tlsConn, nil
 	}
 	return &http.Client{
-		Transport: &http2Transport{conns: conns, RoundTripper: &http2.Transport{ //H
-			DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
+		Transport: &http2Transport{conns: conns, RoundTripper: &http2Request{ //H
+			dial: func(ctx context.Context) (net.Conn, error) { //H
 				conn, err := dialTLS(ctx, tlsConfig)
 				var rejection *tls.ECHRejectionError
 				if errors.As(err, &rejection) {

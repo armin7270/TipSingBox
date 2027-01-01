@@ -117,3 +117,17 @@ func TestH_XHTTPFingerprintExplicitALPN(t *testing.T) {
 		})
 	}
 }
+
+// A server without ALPN names h2 to a client that asks, as Xray's does: Xray's client speaks
+// HTTP/1.1 to a server that names nothing. Its own ALPN stays.
+func TestH_XHTTPServerDefaultALPN(t *testing.T) {
+	for _, testCase := range [][2][]string{
+		{nil, {"h2", "http/1.1"}},
+		{{"http/1.1"}, {"http/1.1"}},
+	} {
+		serverTLS, _ := hNewFingerprintTLSPair(t, testCase[0], "chrome", nil)
+		_, err := NewServer(context.Background(), logger.NOP(), hOptions(t, `{"mode":"packet-up","path":"/xh"}`), serverTLS, &hEchoHandler{})
+		require.NoError(t, err)
+		require.Equal(t, testCase[1], serverTLS.NextProtos())
+	}
+}

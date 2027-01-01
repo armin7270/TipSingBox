@@ -127,6 +127,10 @@ func (w *WARPEndpoint) tryLastWay(ctx context.Context, failover *warpFailover, w
 		w.logger.InfoContext(w.ctx, "WARP scanner: the last way, ", way.Target.AddrPort, " with noise ", noiseName(noise), ", does not answer: ", err, "; searching")
 		return 0, false
 	}
+	if err := w.colos().Check(ctx, way.Target.AddrPort.Addr()); err != nil {
+		w.logger.InfoContext(w.ctx, "WARP scanner: the last way, ", way.Target.AddrPort, ", is not used: ", err, "; searching")
+		return 0, false
+	}
 	failover.noiseAccess.Lock()
 	failover.noise = noise
 	failover.noiseAccess.Unlock()
@@ -155,6 +159,7 @@ func (w *WARPEndpoint) searchBetter(session *warpSession, failover *warpFailover
 	}
 	failover.access.Lock() // no check meanwhile, and the check after it sees the endpoint in use
 	defer failover.access.Unlock()
+	w.afterNaming(session, failover)
 	network := failover.currentNetwork().Name
 	current := failover.current
 	if !current.IsValid() {

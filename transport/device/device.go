@@ -3,9 +3,12 @@ package device
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"time"
 
+	_ "github.com/sagernet/sing-box/hiddify/h2window/tunroom" //H: shares the memory
+	"github.com/sagernet/sing-box/hiddify/tcpcc"              //H
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -54,12 +57,16 @@ type Options struct {
 	PacketRearHeadroom  int
 	Route               func(packet []byte) *tun.OutboundQueue
 	RouteByDestination  func(destination netip.Addr) *tun.OutboundQueue
+	StackFlow           func(network uint8, source netip.AddrPort, destination netip.AddrPort) bool
+	InterfaceRoute      bool
+	TCPCongestion       func(peer netip.Addr) string //H: of each connection with an address in the tunnel; nil: BBR
 	Configuration       Configuration
 }
 
 type Configuration struct {
 	MTU       uint32
 	Address   []netip.Prefix
+	Routes    []netip.Prefix
 	BlockIPv6 bool
 }
 
@@ -84,6 +91,9 @@ func newStack(options Options, memoryTun *tun.MemoryTun) (*tun.Go, error) {
 		Logger:          options.Logger,
 		InterfaceFinder: options.InterfaceFinder,
 		MemoryPressure:  options.MemoryPressure,
+
+		TCPCongestionControl: tcpcc.Default,         //H: Cubic got 5 Mbit/s through a tunnel that loses 2 % of the packets
+		HTCPCongestion:       options.TCPCongestion, //H
 	})
 }
 
@@ -113,32 +123,33 @@ func (d *baseDevice) processInboundBuffers(packetBuffers []*buf.Buffer, writeBuf
 		return writeBuffers(packetBuffers)
 	}
 	packets := make([][]byte, len(packetBuffers))
-	var temporaryBuffers []*buf.Buffer
-	defer func() {
-		buf.ReleaseMulti(temporaryBuffers)
-	}()
 	for i, packetBuffer := range packetBuffers {
 		if packetBuffer.Start() < state.headroom {
-			temporaryBuffer := buf.NewSize(state.headroom + packetBuffer.Len())
-			temporaryBuffer.Resize(state.headroom, 0)
-			common.Must1(temporaryBuffer.Write(packetBuffer.Bytes()))
-			temporaryBuffers = append(temporaryBuffers, temporaryBuffer)
-			packetBuffer = temporaryBuffer
+			headroomBuffer := buf.NewSize(state.headroom + packetBuffer.Len())
+			headroomBuffer.Resize(state.headroom, 0)
+			common.Must1(headroomBuffer.Write(packetBuffer.Bytes()))
+			packetBuffer.Release()
+			packetBuffer = headroomBuffer
+			packetBuffers[i] = packetBuffer
 		}
 		packetBuffer.ExtendHeader(state.headroom)
 		packets[i] = packetBuffer.Bytes()
 	}
 	unconsumed := state.returnPath.ReturnPackets(packets)
-	if len(unconsumed) == 0 {
+	remaining := packetBuffers[:0]
+	for _, packetBuffer := range packetBuffers {
+		if len(unconsumed) > 0 && &unconsumed[0][0] == &packetBuffer.Bytes()[0] {
+			unconsumed = unconsumed[1:]
+			packetBuffer.Advance(state.headroom)
+			remaining = append(remaining, packetBuffer)
+		} else {
+			packetBuffer.Release()
+		}
+	}
+	if len(remaining) == 0 {
 		return nil
 	}
-	unconsumedBuffers := make([]*buf.Buffer, len(unconsumed))
-	for i, packet := range unconsumed {
-		packetBuffer := buf.As(packet)
-		packetBuffer.Advance(state.headroom)
-		unconsumedBuffers[i] = packetBuffer
-	}
-	return writeBuffers(unconsumedBuffers)
+	return writeBuffers(remaining)
 }
 
 func (d *baseDevice) AttachReturn(returnPath tun.Return) error {
@@ -192,6 +203,12 @@ func firstAddresses(addresses []netip.Prefix) (netip.Addr, netip.Addr) {
 		}
 	}
 	return inet4Address, inet6Address
+}
+
+func isLocalAddress(addresses []netip.Prefix, address netip.Addr) bool {
+	return slices.ContainsFunc(addresses, func(prefix netip.Prefix) bool {
+		return prefix.Addr() == address
+	})
 }
 
 func splitPrefixes(prefixes []netip.Prefix) ([]netip.Prefix, []netip.Prefix) {

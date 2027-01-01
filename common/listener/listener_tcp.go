@@ -11,6 +11,7 @@ import (
 	"github.com/sagernet/sing-box/common/proxyproto"
 	"github.com/sagernet/sing-box/common/redir"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/hiddify/tcpcc" //H
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -56,7 +57,8 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 			Interval: keepInterval,
 		}
 	}
-	listenConfig.SetMultipathTCP(l.listenOptions.TCPMultiPath) //H: Go 1.24+ listens MPTCP by default; only when asked
+	listenConfig.Control = control.Append(listenConfig.Control, tcpcc.Control(l.listenOptions.TCPCongestion)) //H: the accepted ones inherit it
+	listenConfig.SetMultipathTCP(l.listenOptions.TCPMultiPath)                                                //H: Go 1.24+ listens MPTCP by default; only when asked
 	if l.tproxy {
 		listenConfig.Control = control.Append(listenConfig.Control, func(network, address string, conn syscall.RawConn) error {
 			return control.Raw(conn, func(fd uintptr) error {
@@ -83,6 +85,14 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 	if l.listenOptions.ProxyProtocol || l.listenOptions.ProxyProtocolAcceptNoHeader { // H: restored
 		tcpListener = proxyproto.NewListener(tcpListener, l.listenOptions.ProxyProtocolAcceptNoHeader)
 	}
+	tcpListener, err = l.hMaskTCP(tcpListener) //H
+	if err != nil {                            //H
+		return nil, err //H
+	} //H
+	tcpListener, err = l.hMendTCP(tcpListener) //H
+	if err != nil {                            //H
+		return nil, err //H
+	} //H
 	l.logger.Info("tcp server started at ", tcpListener.Addr())
 	l.tcpListener = tcpListener
 	return tcpListener, err

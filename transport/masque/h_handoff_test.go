@@ -13,10 +13,11 @@ import (
 	"testing"
 	"time"
 
-	connectip "github.com/Diniboy1123/connect-ip-go"
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/transport/masque/connectip"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/stretchr/testify/require"
@@ -71,11 +72,12 @@ func hHandoffServer(t *testing.T) (*net.UDPAddr, *hSources) {
 			if err != nil {
 				return
 			}
+			conn.SetAllowAnyRoute(true)
 			w.(http.Flusher).Flush() // the answer goes now, not when the handler returns
 			defer conn.Close()
 			buffer := make([]byte, 2048)
 			for {
-				n, err := conn.ReadPacket(buffer, true)
+				n, err := conn.ReadPacket(buffer)
 				if err != nil {
 					return
 				}
@@ -103,10 +105,12 @@ type hDetour struct {
 	locals []string
 	conns  []net.PacketConn
 	dials  atomic.Int32
+	marked atomic.Bool // the dial says it carries a tunnel's QUIC
 }
 
 func (d *hDetour) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	d.dials.Add(1)
+	d.marked.Store(adapter.IsTunnelQUIC(ctx))
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		return nil, err
@@ -173,7 +177,7 @@ func hExchange(t *testing.T, conn *connectip.Conn) {
 	go func() {
 		buffer := make([]byte, 2048)
 		for {
-			n, err := conn.ReadPacket(buffer, true)
+			n, err := conn.ReadPacket(buffer)
 			if err != nil {
 				done <- false
 				return
@@ -203,6 +207,7 @@ func TestH_HandoffMovesConnection(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.close()
 	require.EqualValues(t, 1, detour.dials.Load())
+	require.True(t, detour.marked.Load(), "a detour that refuses browsers' QUIC would refuse the handshake")
 	detourAddress := detour.locals[0]
 	all := sources.since(0)
 	require.Equal(t, detourAddress, all[0], "the handshake came through the detour")

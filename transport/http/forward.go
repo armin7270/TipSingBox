@@ -26,6 +26,7 @@ type upstreamConn struct {
 	destination M.Socksaddr
 	done        chan struct{}
 	err         error
+	serverSide  net.Conn //H
 }
 
 func (c *upstreamConn) closed() bool {
@@ -89,11 +90,15 @@ func (c *serverConn) serveForward(ctx context.Context, request *http.Request, so
 	}
 
 	upstream := c.openUpstream(ctx, source, destination)
+	watch := newForwardWatch(c.conn, c.reader.Reader, upstream) //H
+	defer watch.stop()                                          //H
 	writeDone := make(chan error, 1)
 	go func() {
 		err := request.Write(upstream)
 		if err != nil {
 			upstream.Close()
+		} else {
+			watch.start() //H
 		}
 		writeDone <- err
 	}()
@@ -102,6 +107,11 @@ func (c *serverConn) serveForward(ctx context.Context, request *http.Request, so
 	for {
 		var err error
 		response, err = upstream.readResponse(request)
+		if err != nil && watch.clientGone() { //H
+			c.closeUpstream()
+			c.finishRequestWrite(writeDone)
+			return requestClose, net.ErrClosed
+		}
 		if err != nil {
 			c.closeUpstream()
 			writeErr := c.finishRequestWrite(writeDone)
@@ -135,6 +145,7 @@ func (c *serverConn) serveForward(ctx context.Context, request *http.Request, so
 			c.finishRequestWrite(writeDone)
 			return requestClose, E.New("unexpected 101 response")
 		}
+		watch.stop() //H
 		return c.relayUpgrade(ctx, response, writeDone)
 	}
 
@@ -212,7 +223,7 @@ func (c *serverConn) relayUpgrade(ctx context.Context, response *http.Response, 
 	}
 	upstream := c.upstream
 	c.upstream = nil
-	var upstreamConn net.Conn = upstream
+	upstreamConn := upstream.Conn
 	if upstream.reader.Buffered() > 0 {
 		buffer := buf.NewSize(upstream.reader.Buffered())
 		_, err = buffer.ReadFullFrom(upstream.reader, buffer.FreeLen())

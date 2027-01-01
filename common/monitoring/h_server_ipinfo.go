@@ -16,8 +16,8 @@ import (
 // internet sees. They differ for a relay, a tunnel through a CDN, a chain: the exit is in one
 // country, the server the user connects to in another. Next to the exit's IP info (IpInfo) the
 // monitoring keeps the entry's (ServerIpInfo): the server address of the outbound's options,
-// resolved as its dialer resolves it, looked up through the outbound itself, so neither the
-// network the device is on nor the provider learns which servers it uses.
+// resolved as its dialer resolves it. The request goes through the outbound itself. The IP
+// service receives the server address being looked up and sees the exit as the source.
 
 // serverIpInfos is what this run learned of each server IP: many proxies of a profile share a
 // server, which is looked up once. A failed lookup cools down before the next one
@@ -27,6 +27,7 @@ type serverIpInfos struct {
 }
 
 type serverIpInfoLookup struct {
+	ctx  context.Context // nil once cached
 	done chan struct{}
 	info *ipinfo.IpInfo // nil when the lookup failed
 }
@@ -112,8 +113,8 @@ func (m *OutboundMonitoring) resolveServer(ctx context.Context, domain string) (
 // not in it: the ping and the exit's IP show as soon as they are known, and the test's hard limit
 // (testHardLimit) does not have to wait for a second lookup. exit is the exit's IP info this test
 // looked up, nil when it looked up none.
-func (m *OutboundMonitoring) learnServerIpInfo(tag string, out *outboundState, exit *ipinfo.IpInfo) {
-	if adapter.ServerAddress(m.outboundManager, tag) == "" {
+func (m *OutboundMonitoring) learnServerIpInfo(parent context.Context, tag string, out *outboundState, exit *ipinfo.IpInfo) {
+	if parent.Err() != nil || adapter.ServerAddress(m.outboundManager, tag) == "" {
 		return // no single server, so nothing to learn: no goroutine and no hold for it
 	}
 	out.mu.Lock()
@@ -127,9 +128,12 @@ func (m *OutboundMonitoring) learnServerIpInfo(tag string, out *outboundState, e
 	release := adapter.AcquireOutbound(out.outbound)
 	go func() {
 		defer release()
-		// as long as the exit's lookup may take, a few providers over
-		ctx, cancel := context.WithTimeout(m.ctx, 3*m.timeoutFactor(out.outbound)*m.urlTestTimeout)
+		// as long as the exit's lookup may take: time for a few services that do not answer
+		ctx, cancel := context.WithTimeout(parent, ipinfo.LookupTries*m.timeoutFactor(out.outbound)*m.urlTestTimeout)
 		defer cancel()
+		if ctx.Err() != nil {
+			return
+		}
 		info := m.serverIpInfoOf(ctx, tag, out.outbound, exit, known, knownFromCache)
 		if info == nil {
 			return
@@ -141,6 +145,10 @@ func (m *OutboundMonitoring) learnServerIpInfo(tag string, out *outboundState, e
 			return // removed or replaced meanwhile: the answer is about the old one's server
 		}
 		state.mu.Lock()
+		if parent.Err() != nil {
+			state.mu.Unlock()
+			return
+		}
 		state.history.ServerIpInfo = info
 		state.history.ServerIpInfoFromCache = false
 		// under a staged test's early miss the delay is no result yet (applyInterim): the storage
@@ -149,10 +157,12 @@ func (m *OutboundMonitoring) learnServerIpInfo(tag string, out *outboundState, e
 			m.storeHistory(tag, state.history)
 		}
 		groupTags := state.groupTags
+		history := state.history
 		state.mu.Unlock()
 		m.cacheDirty.Store(true)
 		m.logger.Info("MONITORING server of ", tag, ": IP ", info)
 		m.emitGroupEvent(groupTags)
+		m.keepTopPlaceLearned(tag, out.outbound, history)
 	}()
 }
 

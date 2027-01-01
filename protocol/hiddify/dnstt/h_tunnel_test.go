@@ -11,6 +11,7 @@ import (
 
 	dnstt "github.com/net2share/vaydns/client"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/stretchr/testify/require"
 )
@@ -23,7 +24,7 @@ type hTunnel struct {
 	opened    atomic.Int32
 }
 
-func (t *hTunnel) OpenStream() (net.Conn, error) {
+func (t *hTunnel) Dial(context.Context) (net.Conn, error) {
 	if t.failing.Load() {
 		return nil, errors.New("the session closed")
 	}
@@ -41,7 +42,9 @@ func (t *hTunnel) Close() error {
 // hTunnelOutbound is a ready outbound whose tunnels are hTunnels, sent to made as they are made;
 // each is only finished once wait lets it (nil: at once).
 func hTunnelOutbound(t *testing.T, wait chan struct{}) (*Outbound, chan *hTunnel, chan struct{}) {
-	out := newTestOutbound(t, validOptions())
+	options := validOptions()
+	options.SmartPool = &option.SmartPoolOptions{} // the tunnels alone
+	out := newTestOutbound(t, options)
 	made, started := make(chan *hTunnel, 16), make(chan struct{}, 16)
 	out.newTunnel = func(resolvers []dnstt.Resolver) (dnsTunnel, error) {
 		started <- struct{}{}
@@ -85,7 +88,7 @@ func TestH_DnsttFailedTunnelLeavesNothing(t *testing.T) {
 	before := runtime.NumGoroutine()
 	for range 3 {
 		_, err = out.createDnsttTunnel([]dnstt.Resolver{{ResolverType: dnstt.ResolverTypeUDP, ResolverAddr: silent.LocalAddr().String()}})
-		require.ErrorContains(t, err, "noise")
+		require.ErrorContains(t, err, "failed to connect the tunnel")
 	}
 	// each has a hundred workers
 	require.Eventually(t, func() bool { return runtime.NumGoroutine() < before+50 }, 10*time.Second, 50*time.Millisecond, "the workers of the failed tunnels go on")
@@ -211,7 +214,8 @@ func TestH_DnsttCloseClosesTunnels(t *testing.T) {
 	require.Empty(t, started)
 }
 
-// With single_resolver each resolver has its tunnel: kept while it works, made again when it fails.
+// With single_resolver each resolver has its tunnel, kept when a stream fails on it: it connects again
+// by itself, and the streams it has go on.
 func TestH_DnsttSingleResolverTunnel(t *testing.T) {
 	out, made, _ := hTunnelOutbound(t, nil)
 	for range 2 {
@@ -222,9 +226,12 @@ func TestH_DnsttSingleResolverTunnel(t *testing.T) {
 	tunnel := <-made
 	require.Empty(t, made)
 	tunnel.failing.Store(true)
+	_, err := out.OpenStreamSingleResolver(context.Background())
+	require.Error(t, err)
+	require.Zero(t, tunnel.closed.Load())
+	tunnel.failing.Store(false)
 	conn, err := out.OpenStreamSingleResolver(context.Background())
 	require.NoError(t, err)
 	defer conn.Close()
-	require.EqualValues(t, 1, tunnel.closed.Load())
-	require.Len(t, made, 1)
+	require.Empty(t, made)
 }

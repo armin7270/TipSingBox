@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"sync"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/transport/call/tunnel"
@@ -17,29 +16,26 @@ import (
 
 const chunkSize = 994
 
-type chunkBuf struct {
-	chunks [][]byte
-	count  int
-	size   int
-}
-
 type DCTunnel struct {
-	dc       *webrtc.DataChannel
-	raw      datachannel.ReadWriteCloser
-	writeRaw datachannel.ReadWriteCloser
-	logger   logger.ContextLogger
-	onData   func([]byte)
-	onClose  func()
-	obf      *tunnel.TunnelObfuscator
-	chunked  bool
-	readBuf  int
+	dc        *webrtc.DataChannel
+	raw       datachannel.ReadWriteCloser
+	writeRaw  datachannel.ReadWriteCloser
+	logger    logger.ContextLogger
+	onData    atomic.Pointer[func([]byte)] // atomic: the read loop runs before the caller sets them //H
+	onClose   atomic.Pointer[func()]       //H
+	obf       *tunnel.TunnelObfuscator
+	chunked   bool
+	readBuf   int
+	flow      *FlowGate //H
+	maxQueued uint64    // what flow lets wait on the channel, 0 is hFlowHighWater //H
 
-	recvBufs  sync.Map
+	chunks    chunkBufs
 	sendMsgID atomic.Uint32
 }
 
-func NewDCTunnel(dc *webrtc.DataChannel, obf *tunnel.TunnelObfuscator, readBuf int, logger logger.ContextLogger) *DCTunnel {
-	t := &DCTunnel{dc: dc, obf: obf, readBuf: readBuf, logger: logger}
+func NewDCTunnel(dc *webrtc.DataChannel, obf *tunnel.TunnelObfuscator, readBuf int, maxQueued uint64, logger logger.ContextLogger) *DCTunnel {
+	t := &DCTunnel{dc: dc, obf: obf, readBuf: readBuf, maxQueued: maxQueued, logger: logger}
+	t.limitQueue(dc) //H
 	raw, err := dc.Detach()
 	if err != nil {
 		logger.Warn(fmt.Sprintf("dctunnel: detach failed, using callback mode: %v", err))
@@ -47,9 +43,8 @@ func NewDCTunnel(dc *webrtc.DataChannel, obf *tunnel.TunnelObfuscator, readBuf i
 			t.deliverMessage(msg.Data)
 		})
 		dc.OnClose(func() {
-			if t.onClose != nil {
-				t.onClose()
-			}
+			t.flow.Close() //H
+			t.closed()     //H
 		})
 		return t
 	}
@@ -58,25 +53,28 @@ func NewDCTunnel(dc *webrtc.DataChannel, obf *tunnel.TunnelObfuscator, readBuf i
 	return t
 }
 
-func NewDCTunnelFromRaw(dc *webrtc.DataChannel, raw datachannel.ReadWriteCloser, obf *tunnel.TunnelObfuscator, readBuf int, logger logger.ContextLogger) *DCTunnel {
-	t := &DCTunnel{dc: dc, raw: raw, obf: obf, readBuf: readBuf, logger: logger}
+func NewDCTunnelFromRaw(dc *webrtc.DataChannel, raw datachannel.ReadWriteCloser, obf *tunnel.TunnelObfuscator, readBuf int, maxQueued uint64, logger logger.ContextLogger) *DCTunnel {
+	t := &DCTunnel{dc: dc, raw: raw, obf: obf, readBuf: readBuf, maxQueued: maxQueued, logger: logger}
+	t.limitQueue(dc) //H
 	go t.readLoop()
 	return t
 }
 
-func NewChunkedDCTunnel(readRaw datachannel.ReadWriteCloser, writeDC *webrtc.DataChannel, obf *tunnel.TunnelObfuscator, readBuf int, logger logger.ContextLogger) *DCTunnel {
+func NewChunkedDCTunnel(readRaw datachannel.ReadWriteCloser, writeDC *webrtc.DataChannel, obf *tunnel.TunnelObfuscator, readBuf int, maxQueued uint64, logger logger.ContextLogger) *DCTunnel {
 	writeRaw, err := writeDC.Detach()
 	if err != nil {
 		logger.Error(fmt.Sprintf("dctunnel: write DC detach failed: %v", err))
 		return nil
 	}
-	t := &DCTunnel{raw: readRaw, writeRaw: writeRaw, obf: obf, readBuf: readBuf, logger: logger, chunked: true}
+	t := &DCTunnel{raw: readRaw, writeRaw: writeRaw, obf: obf, readBuf: readBuf, maxQueued: maxQueued, logger: logger, chunked: true}
+	t.limitQueue(writeDC) //H
 	go t.readLoop()
 	return t
 }
 
-func NewChunkedDCTunnelFromRaw(readRaw, writeRaw datachannel.ReadWriteCloser, obf *tunnel.TunnelObfuscator, readBuf int, logger logger.ContextLogger) *DCTunnel {
-	t := &DCTunnel{raw: readRaw, writeRaw: writeRaw, obf: obf, readBuf: readBuf, logger: logger, chunked: true}
+func NewChunkedDCTunnelFromRaw(readRaw, writeRaw datachannel.ReadWriteCloser, writeDC *webrtc.DataChannel, obf *tunnel.TunnelObfuscator, readBuf int, maxQueued uint64, logger logger.ContextLogger) *DCTunnel {
+	t := &DCTunnel{raw: readRaw, writeRaw: writeRaw, obf: obf, readBuf: readBuf, maxQueued: maxQueued, logger: logger, chunked: true}
+	t.limitQueue(writeDC) //H
 	go t.readLoop()
 	return t
 }
@@ -84,10 +82,14 @@ func NewChunkedDCTunnelFromRaw(readRaw, writeRaw datachannel.ReadWriteCloser, ob
 func (t *DCTunnel) SendData(data []byte) {
 	for len(data) >= 4 {
 		frameLen := int(binary.BigEndian.Uint32(data[0:4]))
-		if frameLen < 5 || 4+frameLen > len(data) {
+		if frameLen < 5 || frameLen > len(data)-4 { //H
 			return
 		}
 		body := data[4 : 4+frameLen]
+		if t.flow.Full(body[4]) { //H
+			data = data[4+frameLen:] //H
+			continue                 //H
+		} //H
 		wire := body
 		if t.obf != nil {
 			wire = t.obf.EncryptPayload(body)
@@ -96,6 +98,7 @@ func (t *DCTunnel) SendData(data []byte) {
 				continue
 			}
 		}
+		t.flow.Wait(body[4]) //H
 		if t.chunked {
 			t.sendChunked(wire)
 		} else {
@@ -105,12 +108,23 @@ func (t *DCTunnel) SendData(data []byte) {
 	}
 }
 
-func (t *DCTunnel) SetOnData(fn func([]byte))  { t.onData = fn }
-func (t *DCTunnel) OnData() func([]byte)       { return t.onData }
-func (t *DCTunnel) SetOnClose(fn func())       { t.onClose = fn }
+func (t *DCTunnel) SetOnData(fn func([]byte)) { t.onData.Store(&fn) } //H
+func (t *DCTunnel) OnData() func([]byte) { //H
+	if fn := t.onData.Load(); fn != nil {
+		return *fn
+	}
+	return nil
+}
+func (t *DCTunnel) SetOnClose(fn func()) { t.onClose.Store(&fn) } //H
+func (t *DCTunnel) closed() { //H
+	if fn := t.onClose.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+}
 func (t *DCTunnel) Reconfigure(fps, batch int) {}
 
 func (t *DCTunnel) readLoop() {
+	defer t.flow.Close() //H
 	buf := make([]byte, t.readBuf)
 	for {
 		n, isString, err := t.raw.ReadDataChannel(buf)
@@ -118,9 +132,7 @@ func (t *DCTunnel) readLoop() {
 			if err != io.EOF {
 				t.logger.Warn(fmt.Sprintf("dctunnel: read error: %v", err))
 			}
-			if t.onClose != nil {
-				t.onClose()
-			}
+			t.closed() //H
 			return
 		}
 		if isString {
@@ -145,21 +157,7 @@ func (t *DCTunnel) handleChunk(data []byte) {
 		t.deliverMessage(cp)
 		return
 	}
-	val, _ := t.recvBufs.LoadOrStore(id, &chunkBuf{chunks: make([][]byte, total)})
-	cb := val.(*chunkBuf)
-	if idx < len(cb.chunks) && cb.chunks[idx] == nil {
-		cp := make([]byte, len(payload))
-		copy(cp, payload)
-		cb.chunks[idx] = cp
-		cb.count++
-		cb.size += len(cp)
-	}
-	if cb.count == total {
-		t.recvBufs.Delete(id)
-		out := make([]byte, 0, cb.size)
-		for _, c := range cb.chunks {
-			out = append(out, c...)
-		}
+	if out := t.chunks.add(id, idx, total, payload); out != nil {
 		t.deliverMessage(out)
 	}
 }
@@ -176,11 +174,11 @@ func (t *DCTunnel) deliverMessage(data []byte) {
 		}
 		data = pt
 	}
-	if t.onData != nil && len(data) > 0 {
+	if onData := t.OnData(); onData != nil && len(data) > 0 { //H
 		frame := make([]byte, 4+len(data))
 		binary.BigEndian.PutUint32(frame[0:4], uint32(len(data)))
 		copy(frame[4:], data)
-		t.onData(frame)
+		onData(frame) //H
 	}
 }
 

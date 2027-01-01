@@ -20,6 +20,7 @@ import (
 	"github.com/sagernet/sing-box/transport/masque"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json/badoption" //H
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -80,6 +81,9 @@ func NewWARPOutbound(ctx context.Context, logger log.ContextLogger, tag string, 
 	if config == nil {
 		return nil, E.New("missing WARP MASQUE config")
 	}
+	if options.StallTimeout == 0 { //H: Cloudflare's servers reach the public resolvers it asks, a user's own may not
+		options.StallTimeout = badoption.Duration(masque.DefaultStallTimeout) //H
+	} //H
 	outbound, err := newWARPOutbound(ctx, logger, tag, options, config, peer, profileKey) //H
 	if err == nil {                                                                       //H
 		outbound.ownerFollowsDetour = true // H: the warp endpoint moves the tunnel itself
@@ -155,7 +159,8 @@ func warpTLS(ctx context.Context, logger logger.ContextLogger, options option.MA
 	if err != nil {
 		return nil, E.New("failed to generate cert: ", err)
 	}
-	serverName := options.ServerName //H
+	options.MASQUEOutboundTLSOptions = tcpMaskFingerprint(ctx, logger, options) //H
+	serverName := options.ServerName                                            //H
 	if serverName == "" {
 		serverName = defaultServerName
 	}
@@ -211,7 +216,7 @@ func (w *Outbound) startTunnel(appConfig *Config) error {
 		return err
 	}
 	var scanner *masqueScanner
-	var scan func(http2 bool) (net.Addr, error)
+	var scan func(ctx context.Context, http2 bool) (net.Addr, error)
 	if options.Scanner != nil && options.Scanner.Enabled && !hasPeer(w.peer) { //H: look for endpoints that answer
 		scanner, err = newMASQUEScanner(ctx, logger, w.profileKey, options, outboundDialer, tlsConfig, &w.scanStatus)
 		if err != nil {
@@ -220,7 +225,7 @@ func (w *Outbound) startTunnel(appConfig *Config) error {
 		} else {
 			scanner.noises.setLabels(serverNameLabels(options)) //H: before the first scan
 			scanner.noises.setOpener(opener)                    //H: the probes send what the tunnel sends
-			scan = func(http2 bool) (net.Addr, error) { return scanner.Scan(http2, nil) }
+			scan = func(ctx context.Context, http2 bool) (net.Addr, error) { return w.startScan(ctx, scanner, http2) }
 		}
 	}
 	peer := w.peer
@@ -248,10 +253,12 @@ func (w *Outbound) startTunnel(appConfig *Config) error {
 		UDPInitialPacketSize: options.UDPInitialPacketSize,
 		MTU:                  options.MTU,
 		ReconnectDelay:       options.ReconnectDelay.Build(),
-		RefusedRetries:       options.RefusedRetries, //H
-		Opener:               opener,                 //H
-		DataCheck:            dataCheck,              //H
-		Handoff:              handoff,                //H
+		RefusedRetries:       options.RefusedRetries,      //H
+		Opener:               opener,                      //H
+		DataCheck:            dataCheck,                   //H
+		StallTimeout:         stallTimeout(options),       //H
+		Handoff:              handoff,                     //H
+		DisableConnectionID:  options.DisableConnectionID, //H
 	})
 	if err != nil {
 		if scanner != nil { //H
@@ -259,10 +266,15 @@ func (w *Outbound) startTunnel(appConfig *Config) error {
 		} //H
 		return err
 	}
+	if !hasPeer(peer) { //H: a server of the user's own is the only one
+		tunnel.SetFlowServers(flowServers(options.Scanner)) //H
+	} //H
 	if scanner != nil { //H: scores and failover
 		tunnel.SetFailover(scanner.OnConnected, scanner.NextEndpoint)
-		tunnel.SetTLSConfigFor(scanner.noises.TLSConfig) //H: the server name the scanner found
-		w.tunnelAccess.Lock()                            //H
+		_, lineCuts := scanner.store.LineCuts()           //H: on another network the first flow that passes takes it back
+		tunnel.SetFlowsCut(lineCuts, scanner.setLineCuts) //H
+		tunnel.SetTLSConfigFor(scanner.noises.TLSConfig)  //H: the server name the scanner found
+		w.tunnelAccess.Lock()                             //H
 		w.scanner = scanner
 		w.tunnelAccess.Unlock() //H
 	} else if rotation := newServerNameRotation(ctx, logger, newMASQUENoises(outboundDialer, tlsConfig), options); rotation.needed() { //H: server_names or a wildcard, without the scanner
@@ -289,14 +301,14 @@ func (w *Outbound) startTunnel(appConfig *Config) error {
 // followDetour reconnects the tunnel when a group detour moves to another member: the tunnel
 // keeps its connection on the member it was opened through.
 func (w *Outbound) followDetour() {
-	if w.options.Detour == "" || w.ownerFollowsDetour { //H
+	if w.options.Detour.Tag == "" || w.ownerFollowsDetour { //H
 		return
 	}
 	outboundManager := service.FromContext[adapter.OutboundManager](w.ctx)
 	if outboundManager == nil {
 		return
 	}
-	detour, loaded := outboundManager.Outbound(w.options.Detour)
+	detour, loaded := outboundManager.Outbound(w.options.Detour.Tag)
 	if !loaded {
 		return
 	}

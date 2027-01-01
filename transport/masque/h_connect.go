@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	connectip "github.com/Diniboy1123/connect-ip-go"
 	"github.com/sagernet/quic-go/http3"
+	"github.com/sagernet/sing-box/transport/masque/connectip"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/tls"
 	aTLS "github.com/sagernet/sing/common/tls"
@@ -45,6 +45,13 @@ type connection struct {
 	http2   bool
 	// cancel ends the context the connection was made with: a detour's connection may live on it
 	cancel context.CancelFunc
+	// endpoint is the server the connection was made to
+	endpoint net.Addr
+	// checked is how long the data check took, which says nothing about the endpoint's distance
+	checked time.Duration
+	stall   *stallWatch // nil when off, see h_stall.go
+	path    *pathWidth  // nil over HTTP/2, see h_narrow_path.go
+	ping    *http2Ping  // nil over HTTP/3, see h_http2_ping.go
 }
 
 func (c *connection) close() {
@@ -82,6 +89,7 @@ func (e *Tunnel) connectLeg(ctx context.Context, http2 bool) (*connection, net.A
 	}
 	tlsConfigFor := e.options.TLSConfigFor
 	e.endpointAccess.Unlock()
+	endpoint = flowEndpoint(ctx, endpoint)
 	tlsConfig := e.options.TLSConfig
 	if tlsConfigFor != nil {
 		tlsConfig = tlsConfigFor(http2)
@@ -98,12 +106,22 @@ func (e *Tunnel) connectLeg(ctx context.Context, http2 bool) (*connection, net.A
 		rsp     *http.Response
 		err     error
 	)
+	var path *pathWidth
+	if !http2 {
+		path = &pathWidth{}
+		ctx = e.connectionIDContext(context.WithValue(ctx, pathWidthKey{}, path))
+	}
+	var ping *http2Ping
+	if http2 {
+		ping = &http2Ping{start: time.Now()}
+		ctx = context.WithValue(ctx, http2PingKey{}, ping)
+	}
 	if !http2 && e.options.Handoff.Enabled() { // the handshake abroad, then this line (h_handoff.go)
 		udpConn, tr, ipConn, rsp, err = e.connectHandoff(ctx, tlsConfig, quicConfig, connectURI, endpoint)
 	} else {
 		udpConn, tr, ipConn, rsp, err = connectTunnel(ctx, e.legDialer(http2), tlsConfig, quicConfig, connectURI, endpoint, http2)
 	}
-	conn := &connection{udpConn: udpConn, tr: tr, ipConn: ipConn, http2: http2}
+	conn := &connection{udpConn: udpConn, tr: tr, ipConn: ipConn, http2: http2, endpoint: endpoint, stall: e.newStallWatch(), path: path, ping: ping}
 	if err != nil {
 		conn.close()
 		return nil, endpoint, err
@@ -115,10 +133,19 @@ func (e *Tunnel) connectLeg(ctx context.Context, http2 bool) (*connection, net.A
 	if e.options.DataCheck.Enabled { // packets must flow, not only CONNECT-IP succeed (h_data_check.go)
 		var closeOnce sync.Once
 		closeConn := func() { closeOnce.Do(conn.close) }
-		if err = checkData(e, ctx, conn.ipConn, closeConn); err != nil {
+		start := time.Now()
+		err = checkData(e, ctx, conn.ipConn, closeConn)
+		if err == nil && !http2 && e.options.DataCheck.Packets > 0 { // nor only the first packets of the flow (h_flow_check.go)
+			err = checkFlow(e, ctx, conn.ipConn, closeConn)
+		}
+		if err == nil && e.options.DataCheck.Download > 0 { // nor only small packets (h_download_check.go)
+			err = checkDownload(e, ctx, conn.ipConn, closeConn)
+		}
+		if err != nil {
 			closeConn()
 			return nil, endpoint, err
 		}
+		conn.checked = time.Since(start)
 	}
 	return conn, endpoint, nil
 }
@@ -137,7 +164,7 @@ func (e *Tunnel) connect(ctx context.Context) (*connection, error) {
 }
 
 func (e *Tunnel) connectReported(ctx context.Context, http2 bool) (*connection, error) {
-	conn, endpoint, elapsed, err := e.connectLegRetrying(ctx, http2) // a server without MASQUE is tried again at once
+	conn, endpoint, elapsed, err := e.connectLegSearching(ctx, http2) // a server without MASQUE is tried again at once
 	e.report(ctx, endpoint, http2, elapsed, err)
 	return conn, err
 }
@@ -172,7 +199,7 @@ func (e *Tunnel) connectAuto(attemptCtx context.Context) (*connection, error) {
 	results := make(chan legResult, 2)
 	startLeg := func(http2 bool) {
 		go func() {
-			conn, endpoint, elapsed, err := e.connectLegRetrying(ctx, http2)
+			conn, endpoint, elapsed, err := e.connectLegSearching(ctx, http2)
 			results <- legResult{http2, conn, endpoint, elapsed, err}
 		}()
 	}
@@ -253,7 +280,7 @@ func (e *Tunnel) report(ctx context.Context, endpoint net.Addr, http2 bool, elap
 		return
 	}
 	e.endpointAccess.Lock()
-	onConnected, nextEndpoint, onRejected := e.options.OnConnected, e.options.NextEndpoint, e.options.OnRejected
+	onConnected, onRejected := e.options.OnConnected, e.options.OnRejected
 	if err == nil {
 		e.failures[http2] = 0
 		e.endpointAccess.Unlock()
@@ -273,22 +300,9 @@ func (e *Tunnel) report(ctx context.Context, endpoint net.Addr, http2 bool, elap
 		e.failures[http2] = 0
 	}
 	e.endpointAccess.Unlock()
-	if !failed || nextEndpoint == nil {
-		return
+	if failed {
+		e.switchEndpoint(ctx, endpoint, http2)
 	}
-	next := nextEndpoint(endpoint, http2)
-	if next == nil || ctx.Err() != nil { // or it was looked for on the network before
-		return
-	}
-	e.endpointAccess.Lock()
-	// the same choice as connectLeg: HTTP/2 uses H2Endpoint when there is one
-	if http2 && e.options.H2Endpoint != nil {
-		e.options.H2Endpoint = next
-	} else {
-		e.options.Endpoint = next
-	}
-	e.endpointAccess.Unlock()
-	e.logger.InfoContext(e.ctx, "MASQUE: switched endpoint ", endpoint, " -> ", next)
 }
 
 // SetOnRejected sets the callback for a connect the server refused because of the device (see

@@ -68,27 +68,27 @@ func TestH_WARPLiveWireGuardScanner(t *testing.T) {
 }
 
 func TestH_WARPLiveMASQUEScanner(t *testing.T) {
-	hWARPTrace(t, `"outbounds": [{"type": "masque", "tag": "warp", "scanner": {"enabled": true}}]`)
+	hWARPTrace(t, `"endpoints": [{"type": "warp", "tag": "warp", "mode": "masque", "scanner": {"enabled": true}}]`)
 }
 
 func TestH_WARPLiveMASQUEHTTP2Scanner(t *testing.T) {
-	hWARPTrace(t, `"outbounds": [{"type": "masque", "tag": "warp", "use_http2": true, "scanner": {"enabled": true}}]`)
+	hWARPTrace(t, `"endpoints": [{"type": "warp", "tag": "warp", "mode": "masque", "scanner": {"enabled": true}, "masque": {"vhttp": "h2"}}]`)
 }
 
 // A second start reuses the saved MASQUE profile and the endpoint scores.
 func TestH_WARPLiveMASQUESavedProfile(t *testing.T) {
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	outbound := `"outbounds": [{"type": "masque", "tag": "warp", "scanner": {"enabled": true}}]`
+	outbound := `"endpoints": [{"type": "warp", "tag": "warp", "mode": "masque", "scanner": {"enabled": true}}]`
 	hWARPTraceWithCache(t, outbound, cachePath)
 	hWARPTraceWithCache(t, outbound, cachePath)
 }
 
 func TestH_WARPLiveMASQUEH3(t *testing.T) {
-	hWARPTrace(t, `"outbounds": [{"type": "masque", "tag": "warp", "vhttp": "h3", "scanner": {"enabled": true}}]`)
+	hWARPTrace(t, `"endpoints": [{"type": "warp", "tag": "warp", "mode": "masque", "scanner": {"enabled": true}, "masque": {"vhttp": "h3"}}]`)
 }
 
 func TestH_WARPLiveMASQUEH2(t *testing.T) {
-	hWARPTrace(t, `"outbounds": [{"type": "masque", "tag": "warp", "vhttp": "h2"}]`)
+	hWARPTrace(t, `"endpoints": [{"type": "warp", "tag": "warp", "mode": "masque", "masque": {"vhttp": "h2"}}]`)
 }
 
 // WARP with QUIC noise before each handshake; the scanner probes send it too.
@@ -109,7 +109,7 @@ func TestH_WARPLiveMASQUEMTU(t *testing.T) {
 			options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(`{
 				"log": {"level": "warn"},
 				"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": `+strconv.Itoa(mixedPort)+`}],
-				"outbounds": [{"type": "masque", "tag": "warp", "vhttp": "`+vhttp+`", "mtu": 1400}],
+				"endpoints": [{"type": "warp", "tag": "warp", "mode": "masque", "mtu": 1400, "masque": {"vhttp": "`+vhttp+`"}}],
 				"route": {"final": "warp"}
 			}`))
 			require.NoError(t, err)
@@ -134,4 +134,21 @@ func TestH_WARPLiveMASQUEMTU(t *testing.T) {
 			}, 90*time.Second, 2*time.Second)
 		})
 	}
+}
+
+// MASQUE to WARP with the data check: its DNS answers and its download pass, on each HTTP version.
+func TestH_WARPLiveMASQUEDataCheck(t *testing.T) {
+	for _, vhttp := range []string{"h3", "h2"} {
+		t.Run(vhttp, func(t *testing.T) {
+			hWARPTrace(t, `"endpoints": [{"type": "warp", "tag": "warp", "mode": "masque", "scanner": {"enabled": true},
+				"masque": {"vhttp": "`+vhttp+`", "data_check": {"enabled": true}}}]`)
+		})
+	}
+}
+
+// The endpoint leads to a data center colos allows. When every endpoint is left out, the profile's is used
+// (hiddify-app#3203).
+func TestH_WARPLiveColos(t *testing.T) {
+	hWARPTrace(t, `"endpoints": [{"type": "warp", "tag": "warp", "scanner": {"enabled": true, "exclude_colos": ["DME"]}}]`)
+	hWARPTrace(t, `"endpoints": [{"type": "warp", "tag": "warp", "scanner": {"enabled": true, "colos": ["ZZZ"], "search_timeout": "10s"}}]`)
 }

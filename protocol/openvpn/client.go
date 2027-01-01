@@ -309,6 +309,7 @@ func (c *ClientEndpoint) buildClientOptions(options option.OpenVPNClientEndpoint
 			AuthRetry:           options.AuthRetry,
 			StaticChallenge:     options.StaticChallenge,
 			StaticChallengeEcho: options.StaticChallengeEcho,
+			RefusedGrace:        time.Duration(options.AuthRefusedGrace), //H
 		},
 		Pull: ovpn.ClientPullOptions{
 			Enabled:     true,
@@ -672,7 +673,6 @@ func (c *ClientEndpoint) readLoop(ctx context.Context) {
 			return
 		}
 		err = c.device.WriteInboundBuffers(packetBuffers)
-		buf.ReleaseMulti(packetBuffers)
 		if err != nil {
 			if E.IsCanceled(err) || ctx.Err() != nil {
 				return

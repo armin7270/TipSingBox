@@ -91,6 +91,7 @@ func NewRealityServer(ctx context.Context, logger log.ContextLogger, options opt
 	}
 
 	tlsConfig.SessionTicketsDisabled = true
+	tlsConfig.DynamicRecordSizingDisabled = true //H: as Xray 881d5abd
 	tlsConfig.Log = func(format string, v ...any) {
 		if logger != nil {
 			logger.Trace(fmt.Sprintf(format, v...))
@@ -109,6 +110,9 @@ func NewRealityServer(ctx context.Context, logger log.ContextLogger, options opt
 	}
 	tlsConfig.PrivateKey = privateKey
 	tlsConfig.MaxTimeDiff = time.Duration(options.Reality.MaxTimeDifference)
+	if err = hRealityMldsa65Seed(&tlsConfig, options.Reality); err != nil { //H
+		return nil, err //H
+	} //H
 
 	tlsConfig.ShortIds = make(map[[8]byte]bool)
 	if len(options.Reality.ShortID) == 0 {

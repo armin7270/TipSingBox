@@ -251,7 +251,7 @@ func TestH_EndpointReadinessAndDialValidation(t *testing.T) {
 	ep := hTestEndpoint(&hRecordingRouter{})
 	require.False(t, adapter.IsReady(ep))
 	hRequireDisplay(t, "Awg", adapter.DisplayType(ep))
-	ep.started = true
+	ep.ready.Store(true)
 	require.True(t, adapter.IsReady(ep))
 	require.Equal(t, "Awg", ep.DisplayType())
 
@@ -273,6 +273,7 @@ func TestH_EndpointSetsPeerUser(t *testing.T) {
 	ep := hTestEndpoint(router)
 	ep.peerUsers = peeruser.New([]peeruser.Peer{
 		{User: "alice", AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.10/32")}},
+		{AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.11/32")}},
 	})
 
 	ep.NewConnectionEx(context.Background(), nil, M.ParseSocksaddr("10.8.0.10:40000"), M.ParseSocksaddr("1.1.1.1:443"), nil)
@@ -350,7 +351,7 @@ func hRequireDisplay(t *testing.T, base string, display string, message ...any) 
 // A server listens on its own port; through a detour it could not, as with WireGuard.
 func TestH_EndpointListenPortConflictsWithDetour(t *testing.T) {
 	_, err := NewEndpoint(context.Background(), nil, log.NewNOPFactory().NewLogger("awg"), "awg", option.AwgEndpointOptions{
-		DialerOptions: option.DialerOptions{Detour: "proxy"},
+		DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "proxy"}},
 		PrivateKey:    "uN6S8oN9gV0F8b4yQ5yHqJm5H1n7cPq0p1Yy9Hj2bWk=",
 		ListenPort:    51820,
 	})

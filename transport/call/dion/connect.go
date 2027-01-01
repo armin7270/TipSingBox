@@ -18,7 +18,10 @@ import (
 // Hiddify: it waited 60 s for a first peer and failed without one, and the inbound tried again:
 // a server nobody had joined yet made a new room every two minutes.
 func ConnectCreator(ctx context.Context, cookieStr, roomID, email, password string, readBuf int, dialer N.Dialer, dnsRouter adapter.DNSRouter, accept tunnel.AcceptHandlers, logger logger.ContextLogger) (func(), string, error) {
-	auth, err := NewSession(dialer)
+	// the session outlives the dial, and its requests end with it
+	sessionCtx, cancel := context.WithCancel(context.Background())
+	defer context.AfterFunc(ctx, cancel)()
+	auth, err := NewSessionContext(sessionCtx, dialer)
 	if err != nil {
 		return nil, "", fmt.Errorf("dion: new session: %w", err)
 	}
@@ -98,6 +101,7 @@ func ConnectCreator(ctx context.Context, cookieStr, roomID, email, password stri
 	// TODO(hiddify): nobody waits for call.Done(): when ICE or the signaling dies, the session is
 	// over and is not joined again. Return Done, so protocol/call connects again with its backoff.
 	return func() {
+		cancel()
 		call.Close()
 		access.Lock()
 		closed = true
@@ -119,27 +123,6 @@ func ConnectJoiner(ctx context.Context, roomID, displayName string, readBuf int,
 		readBuf = 32768
 	}
 	joiner := NewDionJoiner(logger, dialer, dnsRouter)
-	tunCh := make(chan tunnel.DataTunnel, 1)
-	// TODO(hiddify): only the first tunnel is taken. The one the joiner makes when it joins again
-	// is dropped below and the bridge keeps the dead one: give it to the bridge (SwapTunnel).
-	joiner.OnConnected = func(tun tunnel.DataTunnel) {
-		select {
-		case tunCh <- tun:
-		default:
-		}
-	}
 	params := fmt.Sprintf(`{"roomId":%q,"displayName":%q}`, roomID, displayName)
-	// TODO(hiddify): RunWithParams returns when its first join fails and tells nobody: the select
-	// below waits until ctx ends and the caller never retries. Have it report its end and error.
-	go joiner.RunWithParams(params)
-	select {
-	case tun := <-tunCh:
-		rb := tunnel.NewJoinerBridge(tun, logger)
-		rb.SetOnConfigAck(joiner.MarkConfigAcked)
-		rb.MarkReady()
-		return rb, joiner.Close, nil
-	case <-ctx.Done():
-		joiner.Close()
-		return nil, nil, ctx.Err()
-	}
+	return tunnel.RunJoiner(ctx, joiner, params, func(onConnected func(tunnel.DataTunnel)) { joiner.OnConnected = onConnected }, logger)
 }

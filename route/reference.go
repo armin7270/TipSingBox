@@ -32,6 +32,7 @@ type ReferenceManager struct {
 	devicePaused           atomic.Bool
 	keepIdle               map[any]bool
 	unreferencedTransports map[string]bool
+	hResults               *observable.Subscriber[struct{}] // H: test results, see h_reference_pace.go
 }
 
 func NewReferenceManager(ctx context.Context, logger log.ContextLogger, options option.Options) *ReferenceManager {
@@ -40,7 +41,7 @@ func NewReferenceManager(ctx context.Context, logger log.ContextLogger, options 
 		staticTransports []string
 	)
 	if options.NTP != nil && options.NTP.Enabled {
-		staticOutbounds = append(staticOutbounds, options.NTP.Detour)
+		staticOutbounds = append(staticOutbounds, options.NTP.Detour.Tag)
 		staticTransports = append(staticTransports, domainResolverServer(options.NTP.DialerOptions))
 	}
 	domainResolvers := make(map[string]string)
@@ -103,7 +104,9 @@ func (m *ReferenceManager) Start(stage adapter.StartStage, scope *adapter.Scope)
 	scope.Add(m.subscriber.Close)
 	history := service.PtrFromContext[urltest.HistoryStorage](m.ctx)
 	if history != nil {
-		history.AddUpdateHook(m.subscriber)
+		m.hResults = observable.NewSubscriber[struct{}](1) //H: apart, they are paced
+		scope.Add(m.hResults.Close)                        //H
+		history.AddUpdateHook(m.hResults)                  //H
 	}
 	clashMode := service.PtrFromContext[clashmode.Manager](m.ctx)
 	if clashMode != nil {
@@ -117,6 +120,8 @@ func (m *ReferenceManager) Start(stage adapter.StartStage, scope *adapter.Scope)
 	go func() { //H
 		m.update() //H
 		m.loop()   //H
+		// H: closed: it can stay in memory with its box, the outbounds not (box.hRelease)
+		m.keepIdle, m.unreferencedTransports = nil, nil //H
 	}() //H
 	if m.pauseManager != nil {
 		pauseCallback := m.pauseManager.RegisterCallback(func(event int) {
@@ -140,14 +145,11 @@ func (m *ReferenceManager) Start(stage adapter.StartStage, scope *adapter.Scope)
 
 func (m *ReferenceManager) loop() {
 	subscription, done := m.subscriber.Subscription()
-	for {
-		select {
-		case <-subscription:
-		case <-done:
-			return
-		}
-		m.update()
-	}
+	var results <-chan struct{} //H
+	if m.hResults != nil {      //H
+		results, _ = m.hResults.Subscription() //H
+	} //H
+	hReferenceLoop(subscription, results, done, hReferenceInterval, m.update) //H: see h_reference_pace.go
 }
 
 func (m *ReferenceManager) update() {

@@ -107,7 +107,6 @@ func TestH_LazyLoadsOnUseAndUnloadsWhenIdle(t *testing.T) {
 	require.Equal(t, []string{N.NetworkTCP}, lazy.Network(), "the real outbound's, once known")
 
 	require.NoError(t, first.Close())
-	lazy.Unload()
 	time.Sleep(150 * time.Millisecond)
 	require.True(t, lazy.Loaded(), "never closed under a connection")
 	require.EqualValues(t, 0, world.closed.Load())
@@ -155,6 +154,15 @@ func TestH_LazyAcquireHoldsAndFreesAtOnce(t *testing.T) {
 	require.False(t, lazy.Loaded(), "only a test holds it")
 	hung()
 	require.False(t, lazy.Loaded())
+
+	// put to rest under its last connection, it goes with that one: nobody waits for a next one
+	last, err := lazy.DialContext(context.Background(), N.NetworkTCP, M.Socksaddr{})
+	require.NoError(t, err)
+	lazy.Unload()
+	require.True(t, lazy.Loaded(), "a connection is open")
+	loaded := world.closed.Load()
+	require.NoError(t, last.Close())
+	require.Eventually(t, func() bool { return world.closed.Load() == loaded+1 }, 2*time.Second, time.Millisecond)
 
 	// a connection of its own lingers; Unload ends that
 	conn, err := lazy.DialContext(context.Background(), N.NetworkTCP, M.Socksaddr{})
@@ -237,4 +245,11 @@ func TestH_LazyClose(t *testing.T) {
 	_, err = lazy.DialContext(context.Background(), N.NetworkTCP, M.Socksaddr{})
 	require.Error(t, err)
 	require.EqualValues(t, 1, world.created.Load())
+}
+
+// The real outbound finds its tag in its context, as one that is not lazy does; the stand-in keeps none.
+func TestH_LazyContextNamesTheOutbound(t *testing.T) {
+	require.Nil(t, adapter.ContextFrom(context.Background()))
+	require.Equal(t, "proxy", adapter.ContextFrom(lazyContext(context.Background(), "proxy")).Outbound)
+	require.Nil(t, adapter.ContextFrom(lazyContext(context.Background(), "")))
 }

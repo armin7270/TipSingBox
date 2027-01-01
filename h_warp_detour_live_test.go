@@ -42,6 +42,9 @@ var hWARPVariants = []hWARPVariant{
 	{"masque-h2", `{"type": "warp", "tag": "warp", "detour": "DETOUR", "unique_identifier": "live-masque", "masque": {"vhttp": "h2"}}`, false, "WARP · MASQUE"},
 	{"masque-auto", `{"type": "warp", "tag": "warp", "detour": "DETOUR", "unique_identifier": "live-masque", "masque": {"enabled": true}}`, false, "WARP · MASQUE"},
 	{"auto", `{"type": "warp", "tag": "warp", "detour": "DETOUR", "unique_identifier": "live-auto", "mode": "auto", "masque": {"vhttp": "h2"}}`, false, "auto"},
+	// WireGuard in MASQUE (Aether's gool), the MASQUE hop behind the detour
+	{"gool", `{"type": "warp", "tag": "warp", "detour": "warp-outer", "unique_identifier": "live-gool-inner", "mode": "wg", "mtu": 1280}, {"type": "warp", "tag": "warp-outer", "detour": "DETOUR", "unique_identifier": "live-masque", "mode": "masque", "mtu": 1280, "masque": {"vhttp": "h3"}}`, false, "WARP · WG"},
+	{"gool-nat64", `{"type": "warp", "tag": "warp", "detour": "warp-outer", "unique_identifier": "live-gool-inner", "mode": "wg", "mtu": 1280, "nat64": {"mode": "auto"}}, {"type": "warp", "tag": "warp-outer", "detour": "DETOUR", "unique_identifier": "live-masque", "mode": "masque", "mtu": 1280, "masque": {"vhttp": "h3"}}`, false, "WARP · WG"},
 	{"masque-outbound", `{"type": "masque", "tag": "warp", "detour": "DETOUR", "unique_identifier": "live-masque-outbound"}`, true, "WARP · MASQUE"},
 }
 
@@ -253,7 +256,9 @@ func TestH_WARPLiveDetour(t *testing.T) {
 				selector, _ := instance.instance.Outbound().Outbound(instance.groupTag)
 				require.True(t, selector.(*group.Selector).SelectOutbound("d-tcp"))
 				// SOCKS4 has no UDP at all
-				ok := assert.Eventually(t, func() bool { return instance.ready() && instance.displayType() == "WARP · MASQUE" && instance.traceOK() },
+				ok := assert.Eventually(t, func() bool {
+					return instance.ready() && instance.displayType() == "WARP · MASQUE" && instance.traceOK()
+				},
 					90*time.Second, 2*time.Second)
 				require.True(t, ok, "auto mode did not move to MASQUE behind a TCP-only proxy: %q", instance.displayType())
 			})

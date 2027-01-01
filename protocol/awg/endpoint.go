@@ -8,15 +8,15 @@ import (
 	"net/netip"
 	"sync"        //H
 	"sync/atomic" //H
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
+	"github.com/sagernet/sing-box/adapter/inbound" //H
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/iponly" //H
-	"github.com/sagernet/sing-box/common/monitoring"
 	"github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/hiddify/peeruser"
+	"github.com/sagernet/sing-box/hiddify/portroam" //H
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/awg"
@@ -42,20 +42,22 @@ type Endpoint struct {
 	router    adapter.Router
 	logger    log.ContextLogger
 	dnsRouter adapter.DNSRouter
-	started   bool
+	connects  bool                  //H: it starts handshakes itself: see h_ready.go
+	ready     atomic.Bool           //H
 	tracker   adapter.StatusTracker //H
 	ctx       context.Context
 	// H: see h_interface_update.go //H
-	deviceStarted atomic.Bool  //H
-	bindAccess    sync.Mutex   //H
-	peers         *domainPeers //H: see h_domain_peer.go
+	deviceStarted atomic.Bool               //H
+	bindAccess    sync.Mutex                //H
+	peers         *domainPeers              //H: see h_domain_peer.go
+	hOptions      option.AwgEndpointOptions //H: the running ones, see h_live_users.go
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.AwgEndpointOptions) (adapter.Endpoint, error) {
 	if options.MTU == 0 {
 		options.MTU = 1408
 	}
-	if options.Detour != "" && options.ListenPort != 0 { //H: a server listens itself, as WireGuard's
+	if options.Detour.Tag != "" && options.ListenPort != 0 { //H: a server listens itself, as WireGuard's
 		return nil, E.New("`listen_port` is conflict with `detour`") //H
 	} //H
 
@@ -82,6 +84,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	dial = portroam.FromContext(ctx).Dialer(dial) //H
 
 	var allowedPrefixBuilder netipx.IPSetBuilder
 	var excludedPrefixBuilder netipx.IPSetBuilder
@@ -115,8 +118,20 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 
-	logger.Debug("AWG IPC config:\n", ipc)
+	logger.Debug("AWG IPC config:\n", withoutSecrets(ipc)) //H
 
+	ep := &Endpoint{ //H: made before its device, which hands it the connections of a server's peers
+		Adapter:   endpoint.NewAdapterWithDialerOptions("awg", tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
+		address:   options.Address,
+		peerUsers: peeruser.New(liveUsers(options.Peers)), //H
+		hOptions:  options,                                //H
+		connects:  hasPeerAddress(options.Peers),          //H
+		router:    router,
+		logger:    logger,
+		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
+		ctx:       ctx,
+		peers:     newDomainPeers(dial, domainPeers, len(options.Peers)), //H
+	}
 	dev, err := awg.NewDevice(ctx, logger, dial, ipc, awg.DeviceOpts{
 		UseIntegratedTun: options.UseIntegratedTun,
 		Address:          options.Address,
@@ -129,25 +144,14 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		Fallback:         fallback,                                             //H
 		ListenPort:       options.ListenPort,                                   //H
 		PeerPending:      len(options.Peers) == 1 && len(domainPeers) == 1,     //H: see h_domain_peer.go
+		Server:           ep.serverOptions(options.ListenPort),                 //H: see h_server.go
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	peerUsers := peeruser.New(common.Map(options.Peers, func(it option.AwgPeerOptions) peeruser.Peer {
-		return peeruser.Peer{User: it.Username, AllowedIPs: it.AllowedIPs}
-	}))
-	return &Endpoint{
-		Device:    dev,
-		Adapter:   endpoint.NewAdapterWithDialerOptions("awg", tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
-		address:   options.Address,
-		peerUsers: peerUsers,
-		router:    router,
-		logger:    logger,
-		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
-		ctx:       ctx,
-		peers:     newDomainPeers(dial, domainPeers, len(options.Peers)), //H
-	}, nil
+	ep.Device = dev //H
+	return ep, nil  //H
 }
 
 func genIpcConfig(opts option.AwgEndpointOptions, resolvePeer func(domain string) (netip.Addr, error)) (string, error) {
@@ -161,6 +165,9 @@ func genIpcConfig(opts option.AwgEndpointOptions, resolvePeer func(domain string
 	}
 	awg := opts.Awg
 	if err := applyMasquerade(&awg); err != nil { //H
+		return "", err
+	}
+	if err := checkSizes(awg); err != nil { //H
 		return "", err
 	}
 	if awg.Jc != 0 {
@@ -272,11 +279,16 @@ func genIpcConfig(opts option.AwgEndpointOptions, resolvePeer func(domain string
 }
 
 func (e *Endpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	user, onClose, loaded := e.peerUsers.Enter(source.Addr, conn, onClose) //H
+	if !loaded {                                                           //H
+		N.CloseOnHandshakeFailure(conn, onClose, inbound.ErrUserRemoved) //H
+		return                                                           //H
+	} //H
 	var metadata adapter.InboundContext
 	metadata.Inbound = e.Tag()
 	metadata.InboundType = e.Type()
 	metadata.Source = source
-	metadata.User = e.peerUsers.Lookup(source.Addr) //H
+	metadata.User = user //H
 	metadata.Destination = destination
 	for _, addr := range e.address {
 		if destination.Addr == addr.Addr() { // only the tunnel's own address is local, as upstream 4913f787f in wireguard
@@ -351,11 +363,16 @@ func (e *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (w *Endpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	user, onClose, loaded := w.peerUsers.Enter(source.Addr, conn, onClose) //H
+	if !loaded {                                                           //H
+		N.CloseOnHandshakeFailure(conn, onClose, inbound.ErrUserRemoved) //H
+		return                                                           //H
+	} //H
 	var metadata adapter.InboundContext
 	metadata.Inbound = w.Tag()
 	metadata.InboundType = w.Type()
 	metadata.Source = source
-	metadata.User = w.peerUsers.Lookup(source.Addr) //H
+	metadata.User = user //H
 	for _, addr := range w.address {
 		if destination.Addr == addr.Addr() { // only the tunnel's own address is local, as upstream 4913f787f in wireguard
 			metadata.OriginDestination = destination
@@ -383,35 +400,14 @@ func (o *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		o.deviceStarted.Store(err == nil) //H
 		return err                        //H
 	case adapter.StartStatePostStart:
-		o.startResolvingPeers() //H: the DNS router is ready now
-		go o.readyChecker()
+		o.startResolvingPeers()           //H: the DNS router is ready now
+		o.startReadiness(scope.Context()) //H: see h_ready.go
 	}
 	return nil
 }
 
-func (w *Endpoint) readyChecker() {
-	for i := 0; i < 10; i++ {
-		if w.deviceReady() {
-			break
-		}
-		select {
-		case <-w.ctx.Done():
-			return
-		case <-time.After(time.Second):
-		}
-	}
-	w.started = true
-	if m := monitoring.Get(w.ctx); m != nil {
-		m.TestNow(w.Tag())
-	}
-}
-
-func (w *Endpoint) deviceReady() bool {
-	return w.Device != nil && w.Device.IsUnderLoad()
-}
-
 func (w *Endpoint) Status() adapter.Status { //H
-	return w.tracker.Status(w.started || w.deviceReady()) //H
+	return w.tracker.Status(w.ready.Load()) //H
 } //H
 
 // singlePeer is the address of the only peer, when there is one with an IP address. //H

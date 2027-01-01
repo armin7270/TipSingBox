@@ -23,8 +23,7 @@ import (
 	"github.com/sagernet/sing-box/common/xray/net"
 	"github.com/sagernet/sing-box/common/xray/pipe"
 	"github.com/sagernet/sing-box/common/xray/signal/done"
-	"github.com/sagernet/sing-box/common/xray/uuid"
-	"github.com/sagernet/sing-box/hiddify/h2frame" //H
+	"github.com/sagernet/sing-box/hiddify/quicbbr" //H
 	"github.com/sagernet/sing-box/option"
 	qtls "github.com/sagernet/sing-quic"
 	"github.com/sagernet/sing/common"
@@ -34,7 +33,6 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	sHTTP "github.com/sagernet/sing/protocol/http"
 	"github.com/sagernet/sing/service"
-	"golang.org/x/net/http2"
 )
 
 type Client struct {
@@ -120,12 +118,12 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+	ctx = hWithoutTrace(ctx) //H: a trace of the request that dials through us is not for ours
 	options := c.options
 	mode := c.options.Mode
 	sessionId := ""
 	if c.options.Mode != "stream-one" {
-		sessionIdUuid := uuid.New()
-		sessionId = sessionIdUuid.String()
+		sessionId = hSessionID(options) //H
 	}
 	requestURL := c.baseRequestURL
 	requestURL2 := c.baseRequestURL2
@@ -139,18 +137,29 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	} //H
 	var closed atomic.Int32
 	reader, writer := io.Pipe()
+	var uploaded chan struct{} //H: set in packet-up, see h_close_drain.go
+	release := func() {        //H
+		if xmuxClient != nil {
+			xmuxClient.DoneRunning()
+		}
+		if xmuxClient2 != nil && xmuxClient2 != xmuxClient {
+			xmuxClient2.DoneRunning()
+		}
+	} //H
 	conn := splitConn{
 		writer: writer,
 		onClose: func() {
 			if closed.Add(1) > 1 {
 				return
 			}
-			if xmuxClient != nil {
-				xmuxClient.DoneRunning()
-			}
-			if xmuxClient2 != nil && xmuxClient2 != xmuxClient {
-				xmuxClient2.DoneRunning()
-			}
+			if uploaded == nil { //H
+				release() //H
+				return    //H
+			} //H
+			go func() { //H: the last uploads still need the client
+				hWaitFor(uploaded, hCloseLimit) //H
+				release()                       //H
+			}() //H
 		},
 	}
 	fail := func(err error) (net.Conn, error) { //H: a failed dial releases what it took
@@ -190,22 +199,33 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		}
 		return &conn, nil
 	}
-	scMaxEachPostBytes := hMinScMaxEachPostBytes(options.GetNormalizedScMaxEachPostBytes()) //H: was a panic that took the whole app down
+	scMaxEachPostBytes := hMinScMaxEachPostBytes(hPostBytes(options)) //H: was a panic that took the whole app down
 	scMinPostsIntervalMs := options.GetNormalizedScMinPostsIntervalMs()
 	maxUploadSize := scMaxEachPostBytes.Rand()
 	// WithSizeLimit(0) will still allow single bytes to pass, and a lot of
 	// code relies on this behavior. Subtract 1 so that together with
 	// uploadWriter wrapper, exact size limits can be enforced
 	// uploadPipeReader, uploadPipeWriter := pipe.New(pipe.WithSizeLimit(maxUploadSize - 1))
+	size := hNewPostSize(maxUploadSize, scMinPostsIntervalMs) //H: a post grows with what the network takes, see h_post_size.go
 	// H: the pipe takes a write while it holds no more than its limit, and the writer puts in
 	// pieces of hUploadPiece at most: a post is never bigger than maxUploadSize
-	uploadPipeReader, uploadPipeWriter := pipe.New(pipe.WithSizeLimit(maxUploadSize - hUploadPiece(maxUploadSize))) //H
+	uploadPipeReader, uploadPipeWriter := pipe.New(pipe.WithChangingLimit(size.pipeLimit)) //H
 	conn.writer = uploadWriter{
 		uploadPipeWriter,
 		maxUploadSize,
 	}
-	ctx = context.WithoutCancel(ctx) //H: the uploads belong to the conn, which outlives the dial context
+	ctx = context.WithoutCancel(ctx)                     //H: the uploads belong to the conn, which outlives the dial context
+	uploaded = make(chan struct{})                       //H
+	conn.reader = hNewDrainReader(conn.reader, uploaded) //H
 	go func() {
+		var allPosts sync.WaitGroup //H
+		defer func() {              //H
+			go func() { //H
+				allPosts.Wait() //H
+				close(uploaded) //H
+			}() //H
+		}() //H
+		defer size.Close() //H
 		var seq int64
 		var lastWrite time.Time
 		var requestOnly bool //H: the upload before carried the proxy protocol's request and nothing else
@@ -213,17 +233,20 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 		// which are not the conn's to release when it closes
 		dynamicHTTPClient := httpClient
 		dynamicXmuxClient := xmuxClient
-		defer func() { //H: a client taken for the uploads is given back when they end
+		posts := new(sync.WaitGroup) //H: the uploads under way over dynamicXmuxClient
+		defer func() {               //H: a client taken for the uploads is given back when they end
 			if dynamicXmuxClient != nil && dynamicXmuxClient != xmuxClient {
-				dynamicXmuxClient.DoneRunning()
+				hReleaseAfter(dynamicXmuxClient, posts) //H
 			}
 		}()
 		for {
 			wroteRequest := done.New()
+			var sending hSending //H
 			ctx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 				WroteRequest: func(httptrace.WroteRequestInfo) {
 					wroteRequest.Close()
 				},
+				GotConn: sending.start, //H
 			})
 			// this intentionally makes a shallow-copy of the struct so we
 			// can reassign Path (potentially concurrently)
@@ -236,11 +259,12 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 			// by offloading the uploads into a buffered pipe, multiple conn.Write
 			// calls get automatically batched together into larger POST requests.
 			// without batching, bandwidth is extremely limited.
-			chunk, err := uploadPipeReader.ReadMultiBuffer()
+			chunk, err := size.next(uploadPipeReader) //H
 			if err != nil {
 				break
 			}
 			lastWrite = time.Now()
+			length := chunk.Len()                                //H: the chunk is the upload's from here on
 			requestOnly = seq == 1 && chunk.Len() < hRequestOnly //H: seq was counted up above: this is the first upload
 			if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
 				(dynamicXmuxClient.UnreusableAt != time.Time{} && lastWrite.After(dynamicXmuxClient.UnreusableAt))) {
@@ -248,23 +272,28 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 				// H: running until the uploads end or move on
 				dynamicHTTPClient, dynamicXmuxClient = c.getHTTPClient()
 				if previous != xmuxClient { //H
-					previous.DoneRunning() //H
+					hReleaseAfter(previous, posts) //H
 				} //H
+				posts = new(sync.WaitGroup) //H
 			}
-			go func(httpClient DialerClient) {
+			posts.Add(1)                                              //H
+			allPosts.Add(1)                                           //H
+			go func(httpClient DialerClient, posts *sync.WaitGroup) { //H: posts
+				defer allPosts.Done() //H
+				defer posts.Done()    //H
 				err := httpClient.PostPacket(
 					ctx,
 					url.String(),
 					sessionId,
 					seqStr,
-					&buf.MultiBufferContainer{MultiBuffer: chunk},
+					hNewUploadBody(chunk), //H
 					int64(chunk.Len()),
 				)
 				wroteRequest.Close()
 				if err != nil {
 					uploadPipeReader.Interrupt()
 				}
-			}(dynamicHTTPClient)
+			}(dynamicHTTPClient, posts) //H: posts
 			if _, ok := dynamicHTTPClient.(*DefaultDialerClient); ok {
 				select {
 				case <-ctx.Done():
@@ -272,6 +301,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 				}
 
 			}
+			size.sent(length, sending.took(lastWrite)) //H
 		}
 	}()
 	return &conn, nil
@@ -339,8 +369,10 @@ func getBaseRequestURL(options *option.V2RayXHTTPBaseOptions, dest M.Socksaddr, 
 func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXHTTPBaseOptions, tlsConfig tls.Config) DialerClient {
 	httpVersion := decideHTTPVersion(tlsConfig)
 	var trackConn func(net.Conn) net.Conn //H: set below, once the client exists
+	var silence *hSilence                 //H: the same
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
-		conn, err := dialer.DialContext(ctxInner, "tcp", dest)
+		ctxInner = hWithoutTrace(ctxInner)                                                         //H: a dial may make other requests, see h_trace.go
+		conn, err := dialer.DialContext(adapter.ContextForMultiplexSession(ctxInner), "tcp", dest) //H: a selector in the detour ends it
 		if err != nil {
 			return nil, err
 		}
@@ -378,7 +410,8 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
 		transport = &http3.Transport{
 			QUICConfig: quicConfig,
 			Dial: func(ctx context.Context, addr string, tlsCfg *gotls.Config, cfg *quic.Config) (*quic.Conn, error) {
-				udpConn, dErr := dialer.DialContext(ctx, N.NetworkUDP, dest)
+				ctx = hWithoutTrace(ctx)                                                                         //H
+				udpConn, dErr := dialer.DialContext(adapter.ContextForMultiplexSession(ctx), N.NetworkUDP, dest) //H
 				if dErr != nil {
 					return nil, dErr
 				}
@@ -387,29 +420,17 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
 					udpConn.Close()  //H
 					return nil, dErr //H
 				} //H
+				quicbbr.Use(quicConn)        //H
+				silence.quic.Store(quicConn) //H
 				// quic-go does not close a socket it was given: it stayed open after the connection ended
 				context.AfterFunc(quicConn.Context(), func() { udpConn.Close() }) //H
 				return quicConn, nil                                              //H
 			},
 		}
 	case "2":
-		if keepAlivePeriod == 0 {
-			keepAlivePeriod = net.ChromeH2KeepAlivePeriod
-		}
-		if keepAlivePeriod < 0 {
-			keepAlivePeriod = 0
-		}
-		transport = &http2.Transport{
-			DialTLSContext: func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
-				conn, err := dialContext(ctxInner) //H
-				if err != nil {                    //H
-					return nil, err //H
-				} //H
-				return h2frame.NewConn(conn), nil //H: an open upload held a buffer of 512 KB
-			},
-			IdleConnTimeout: net.ConnIdleTimeout,
-			ReadIdleTimeout: keepAlivePeriod,
-		}
+		browser, userAgent := hBrowser(tlsConfig)                                                    //H
+		options = hWithUserAgent(options, userAgent)                                                 //H
+		transport = hHTTP2Transport(dialContext, options.H2Params.Build(), keepAlivePeriod, browser) //H
 	default:
 		httpDialContext := func(ctxInner context.Context, network string, addr string) (net.Conn, error) {
 			return dialContext(ctxInner)
@@ -429,10 +450,11 @@ func createHTTPClient(dest M.Socksaddr, dialer N.Dialer, options *option.V2RayXH
 			Transport: transport,
 		},
 		httpVersion:    httpVersion,
-		uploadRawPool:  &sync.Pool{},
 		dialUploadConn: dialContext,
 	}
-	trackConn = client.hTrack //H
+	trackConn = client.hTrack         //H
+	silence = &client.silence         //H
+	silence.born.Store(hSilenceNow()) //H
 	return client
 }
 

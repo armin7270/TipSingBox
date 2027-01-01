@@ -29,7 +29,8 @@ type transferPlan struct {
 	download    int
 	candidates  int
 	timeout     time.Duration
-	concurrency int // 0: the monitoring's workers
+	concurrency int     // 0: the monitoring's workers
+	rest        float64 // see h_transfer_rest.go
 }
 
 const (
@@ -52,6 +53,7 @@ func qualityOf(options option.MonitoringOptions) *quality {
 		candidates:  check.Candidates,
 		timeout:     check.Timeout.Build(),
 		concurrency: max(check.Concurrency, 0),
+		rest:        max(check.Rest, 0),
 	}
 	if plan.upload == 0 && plan.download == 0 {
 		return measured
@@ -85,6 +87,9 @@ func (m *OutboundMonitoring) measures() *quality {
 // had failed while it was a candidate ranked last for good, with nothing checking it again. A
 // check that a network reset broke, or that was turned off while it ran, records nothing: the
 // reset closed its connections, whatever the outbounds carry.
+//
+// Between two of them the line is left to the user for a while, and the check stops early when what it learns
+// is not wanted any more: see h_transfer_rest.go.
 func (m *OutboundMonitoring) checkTransfers() {
 	plan := m.measures().transfer
 	if plan == nil {
@@ -96,6 +101,15 @@ func (m *OutboundMonitoring) checkTransfers() {
 		m.forgetTransfers(nil)
 		return
 	}
+	ctx, end := m.transferContext()
+	defer end()
+	if m.networkSeq.Load() != networkSeq || m.cycleAgain.Load() { // told before it could be stopped
+		return
+	}
+	if m.pause != nil && m.pause.IsDevicePaused() { // asleep before it could be stopped
+		return
+	}
+	rest := m.newTransferRest(plan, len(tags))
 	results := make([]transferResult, len(tags))
 	took := make([]time.Duration, len(tags))       // how long the transfers of a candidate that passed took
 	through := make([]adapter.Outbound, len(tags)) // the instances checked: a reload may replace one meanwhile
@@ -111,7 +125,13 @@ func (m *OutboundMonitoring) checkTransfers() {
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			results[i], took[i], through[i] = m.transferOf(tag, plan)
+			rest.begins()
+			if ctx.Err() != nil {
+				return
+			}
+			var busy time.Duration
+			results[i], took[i], busy, through[i] = m.transferOf(ctx, tag, plan)
+			sleepUntilDone(ctx, rest.after(busy, results[i] == transferPassed))
 		}()
 	}
 	wg.Wait()
@@ -125,6 +145,10 @@ func (m *OutboundMonitoring) checkTransfers() {
 		return
 	}
 	if m.measures().transfer == nil { // turned off meanwhile: SetSchedule forgot the results
+		return
+	}
+	if ctx.Err() != nil {
+		m.logger.Info("MONITORING transfer check: stopped: the outbounds are tested again first, or the device sleeps")
 		return
 	}
 	passed := 0
@@ -260,26 +284,27 @@ const (
 )
 
 // transferOf reports what the check learned of tag, each endpoint tried in turn within the
-// plan's timeout, how long the transfers took at the endpoint that passed, and the instance it
-// went through: nil when tag is no longer monitored.
-func (m *OutboundMonitoring) transferOf(tag string, plan *transferPlan) (transferResult, time.Duration, adapter.Outbound) {
+// plan's timeout, how long the transfers took at the endpoint that passed, how long all of them kept the
+// line busy, and the instance it went through: nil when tag is no longer monitored.
+func (m *OutboundMonitoring) transferOf(parent context.Context, tag string, plan *transferPlan) (result transferResult, took time.Duration, busy time.Duration, through adapter.Outbound) {
 	state := m.getState(tag)
 	if state == nil {
-		return transferUnknown, 0, nil
+		return transferUnknown, 0, 0, nil
 	}
 	release := adapter.AcquireOutbound(state.outbound) // a lazy outbound stays over the check
 	defer release()
 	timeout := m.timeoutFactor(state.outbound) * plan.timeout
-	result := transferUnknown
+	result = transferUnknown
 	for _, endpoint := range plan.endpoints {
-		ctx, cancel := context.WithTimeout(m.ctx, timeout)
-		start := time.Now()
-		err := urltest.URLTestTransfer(ctx, endpoint, state.outbound, plan.upload, plan.download)
-		took := time.Since(start)
+		ctx, cancel := context.WithTimeout(parent, timeout)
+		dialer := newMovingDialer(state.outbound)
+		err := urltest.URLTestTransfer(ctx, endpoint, dialer, plan.upload, plan.download)
+		took = time.Since(dialer.start)
+		busy += dialer.busy()
 		cancel()
 		if err == nil {
 			m.logger.Debug("outbound ", tag, ": transfer check at ", endpoint, " passed in ", took)
-			return transferPassed, took, state.outbound
+			return transferPassed, took, busy, state.outbound
 		}
 		m.logger.Debug("outbound ", tag, ": transfer check at ", endpoint, " failed: ", err)
 		var rejected *urltest.TransferRejectedError
@@ -287,11 +312,12 @@ func (m *OutboundMonitoring) transferOf(tag string, plan *transferPlan) (transfe
 			result = transferFailed
 		}
 	}
-	return result, 0, state.outbound
+	return result, 0, busy, state.outbound
 }
 
 // setTransfer records the transfer check's result of tag, with how long its transfers took in
-// ms when it passed (0 otherwise), and tells its groups when either changed.
+// ms when it passed (0 otherwise), and when it did, and tells its groups. A result that is the
+// same as the one before is recorded too, with its new time: the app shows when it last ran.
 // through is the instance the check went through, nil for whichever is there: when a reload
 // replaced it meanwhile the result is dropped, as the new instance is unchecked.
 func (m *OutboundMonitoring) setTransfer(tag string, transfer *bool, transferTime uint32, through adapter.Outbound) {
@@ -301,23 +327,29 @@ func (m *OutboundMonitoring) setTransfer(tag string, transfer *bool, transferTim
 	}
 	state.mu.Lock()
 	known := state.history.Transfer
-	if (known == nil) == (transfer == nil) && (known == nil || *known == *transfer) && state.history.TransferTime == transferTime {
+	if known == nil && transfer == nil {
 		state.mu.Unlock()
 		return
 	}
+	var at time.Time
+	if transfer != nil {
+		at = time.Now()
+	}
 	state.history.Transfer = transfer
 	state.history.TransferTime = transferTime
+	state.history.TransferAt = at
 	if state.tentative {
 		// a staged test of it shows a notice: history is that miss, not a result, and is not
 		// stored (see applyInterim); the groups read confirmed meanwhile, which takes the result
 		state.confirmed.Transfer = transfer
 		state.confirmed.TransferTime = transferTime
+		state.confirmed.TransferAt = at
 	} else {
 		m.storeHistory(tag, state.history)
 	}
 	groupTags := state.groupTags
 	state.mu.Unlock()
-	if transfer != nil && !*transfer {
+	if transfer != nil && !*transfer && (known == nil || *known) {
 		m.logger.Info("MONITORING transfer ", tag, ": failed, ranked behind the members that did not fail")
 	}
 	m.emitGroupEvent(groupTags)

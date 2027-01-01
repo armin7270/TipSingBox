@@ -25,6 +25,7 @@ type LowestDelay struct {
 	stay             time.Duration            // H: how long that member stays while it answers, minStay
 	confirmations    int                      // H: consecutive measurements a challenger must win by the tolerance, see option.SwitchConfirmations
 	streak           map[string]*switchStreak // H: the challenger winning so far, per network
+	turnedDown       bool                     // H: a faster member was turned down for the stay at the last results, see h_stay.go
 
 	mu sync.Mutex
 }
@@ -84,6 +85,8 @@ func (s *LowestDelay) UpdateOutboundsInfo(history map[string]*adapter.URLTestHis
 	min, delays := getMinDelay(reported, history) // real pings first, then cached ones
 
 	s.mu.Lock()
+	s.turnedDown = false              //H
+	since := time.Since(s.switchedAt) //H: once for both networks: when TCP moves now, UDP is not kept back by it
 	changed := false
 	for net, best := range min {
 		current := s.selectedOutbound[net]
@@ -108,9 +111,10 @@ func (s *LowestDelay) UpdateOutboundsInfo(history map[string]*adapter.URLTestHis
 				s.logKeep(net, current, best, history, "a cached ping does not take a real one") //H
 				continue                                                                         //H
 			} //H
-			leaves := leavesFailedTransfer(history, currentHis, bestHis)                                //H: it failed the transfer check and best did not: neither the stay nor the tolerance keeps it, see h_score.go
-			if since := time.Since(s.switchedAt); !leaves && !s.switchedAt.IsZero() && since < s.stay { //H
+			leaves := leavesFailedTransfer(history, currentHis, bestHis) //H: it failed the transfer check and best did not: neither the stay nor the tolerance keeps it, see h_score.go
+			if !leaves && since < s.stay {                               //H
 				s.logKeep(net, current, best, history, "chosen ", since.Round(time.Second), " ago, stays ", s.stay) //H
+				s.turnedDown = s.turnedDown || uint32(bestMeasured)+threshold < uint32(currentMeasured)             //H
 				continue                                                                                            //H
 			} //H
 			if !leaves && uint32(bestMeasured)+threshold >= uint32(currentMeasured) { //H

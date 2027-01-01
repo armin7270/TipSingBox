@@ -45,8 +45,7 @@ type URLTestHistory struct {
 	// LastGood: the last delay of a test that worked, kept when a later one fails: of the
 	// outbounds that fail, the ones that worked are tested first. //H
 	LastGood uint16 `json:"last_good,omitempty"` //H
-	// Tentative: Delay is a staged test's miss at its first mark, while an attempt may still
-	// answer. A group may prefer another member on it, but must not take the member for dead
+	// Tentative: Delay is a staged test's notice that there is no answer yet, not a result. A group may prefer another member on it, but must not take the member for dead
 	// and close its connections. Only what monitoring hands a group; never stored. //H
 	Tentative bool `json:"-"` //H
 	// Jitter: how much the round trips of one connection through the outbound vary, in ms, when
@@ -59,6 +58,9 @@ type URLTestHistory struct {
 	// TransferTime: how long the transfer check's upload and download took through the
 	// outbound, in ms, when it passed that check; 0 otherwise. Never stored. //H
 	TransferTime uint32 `json:"-"` //H
+	// TransferAt: when the transfer check told Transfer, the last time also when it told the same
+	// again; zero when Transfer is nil. Never stored. //H
+	TransferAt time.Time `json:"-"` //H
 }
 
 type URLTestHistoryStorage interface {

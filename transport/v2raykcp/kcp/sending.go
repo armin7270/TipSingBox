@@ -12,6 +12,8 @@ type SendingWindow struct {
 	totalInFlightSize uint32
 	writer            SegmentWriter
 	onPacketLoss      func(uint32)
+	budget            *sendBudget //H
+	waiting           int64       //H: bytes of it that this window took
 }
 
 func NewSendingWindow(writer SegmentWriter, onPacketLoss func(uint32)) *SendingWindow {
@@ -29,6 +31,7 @@ func (sw *SendingWindow) Release() {
 	}
 	for sw.cache.Len() > 0 {
 		seg := sw.cache.Front().Value.(*DataSegment)
+		sw.hGiveBack(seg) //H
 		seg.Release()
 		sw.cache.Remove(sw.cache.Front())
 	}
@@ -48,6 +51,7 @@ func (sw *SendingWindow) Push(number uint32, b *buf.Buffer) {
 	seg.payload = b
 
 	sw.cache.PushBack(seg)
+	sw.hTake(seg) //H
 }
 
 func (sw *SendingWindow) FirstNumber() uint32 {
@@ -60,6 +64,7 @@ func (sw *SendingWindow) Clear(una uint32) {
 		if seg.Number >= una {
 			break
 		}
+		sw.hGiveBack(seg) //H
 		seg.Release()
 		sw.cache.Remove(sw.cache.Front())
 	}
@@ -141,6 +146,7 @@ func (sw *SendingWindow) Remove(number uint32) bool {
 			if sw.totalInFlightSize > 0 {
 				sw.totalInFlightSize--
 			}
+			sw.hGiveBack(seg) //H
 			seg.Release()
 			sw.cache.Remove(e)
 			return true
@@ -159,7 +165,6 @@ type SendingWorker struct {
 	remoteNextNumber           uint32
 	controlWindow              uint32
 	fastResend                 uint32
-	windowSize                 uint32
 	firstUnacknowledgedUpdated bool
 	closed                     bool
 }
@@ -170,9 +175,9 @@ func NewSendingWorker(kcp *Connection) *SendingWorker {
 		fastResend:       2,
 		remoteNextNumber: 32,
 		controlWindow:    kcp.Config.GetSendingInFlightSize(),
-		windowSize:       kcp.Config.GetSendingBufferSize(),
 	}
 	worker.window = NewSendingWindow(worker, worker.OnPacketLoss)
+	worker.window.budget = budgetOf(kcp.Config) //H
 	return worker
 }
 
@@ -265,7 +270,7 @@ func (w *SendingWorker) Push(b *buf.Buffer) bool {
 		return false
 	}
 
-	if w.window.Len() > w.windowSize {
+	if w.window.Len() > w.conn.Config.hUsefulSending(w.conn.roundTrip.hLowest()) || !w.window.budget.allows(w.window.Len(), w.window.waiting) { //H
 		return false
 	}
 

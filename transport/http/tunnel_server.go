@@ -26,14 +26,26 @@ type TunnelRequest interface {
 }
 
 func (s *Server) authenticate(ctx context.Context, request *http.Request, headerName string) (context.Context, error) {
-	if s.authenticator == nil {
+	if s.hTLSUser != nil { //H
+		if username, known := s.hTLSUser(request.TLS); known { //H
+			return auth.ContextWithUser(ctx, username), nil //H
+		} //H
+		if s.authenticator == nil { //H: nobody has a password
+			return nil, E.New("authentication failed: the client has no known key") //H
+		} //H
+	} //H
+	authenticator := s.authenticator //H
+	if s.hAuthenticate != nil {      //H
+		ctx, authenticator = s.hAuthenticate(ctx) //H
+	} //H
+	if authenticator == nil { //H
 		return ctx, nil
 	}
 	username, password, valid := badhttp.ParseBasicAuth(request.Header.Get(headerName))
 	if !valid {
 		return nil, E.New("authentication failed: missing or malformed ", headerName)
 	}
-	if !s.authenticator.Verify(username, password) {
+	if !authenticator.Verify(username, password) { //H
 		return nil, E.New("authentication failed: username=", username)
 	}
 	return auth.ContextWithUser(ctx, username), nil
@@ -130,7 +142,7 @@ func (r *httpTunnelRequest) Accept() (io.ReadWriteCloser, error) {
 			return stream, nil
 		}
 	}
-	r.wrapper = v2rayhttp.NewHTTP2Wrapper(&v2rayhttp.ServerHTTPConn{
+	r.wrapper = v2rayhttp.NewHTTP2Wrapper(r.request.Context(), &v2rayhttp.ServerHTTPConn{
 		HTTP2Conn:  v2rayhttp.NewHTTPConn(r.request.Body, r.writer),
 		Controller: http.NewResponseController(r.writer),
 	})

@@ -27,6 +27,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/dnspool"
+	"github.com/sagernet/sing-box/common/portrotate"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -71,6 +72,7 @@ type Outbound struct {
 
 	// smart pool: the client's one resolver is the pool, fed with the candidates that pass the probe
 	pool       *dnspool.Pool
+	probe      *soar.Probe // the tunnel test of the pool's candidates
 	candidates []dnspool.Candidate
 	discover   bool          // the client's own discovery runs too
 	poolReady  chan struct{} // closed when the first resolver joined the pool
@@ -131,13 +133,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	default:
 		return nil, E.New("tcp must be auto, on, only or off, not ", strconv.Quote(options.TCP))
 	}
-	if options.PreTestDomain == "" {
-		options.PreTestDomain = "www.google.com"
-	}
-	if options.PreTestRecordType == "" {
-		options.PreTestRecordType = "a"
-	}
-	if options.Detour != "" {
+	if options.Detour.Tag != "" {
 		logger.Warn("soar: detour is not supported, the DNS queries go out directly")
 	}
 	explicit := make([]string, 0, len(options.Resolvers))
@@ -185,13 +181,16 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	// the resolver sockets go out like any outbound's (bind_interface, routing_mark, the
 	// platform's protect), or on a VPN their queries loop back into the tunnel
 	dialerOptions := options.DialerOptions
-	dialerOptions.Detour = ""
+	dialerOptions.Detour = option.OutboundReference{}
 	defaultDialer, err := dialer.NewDefault(ctx, dialerOptions)
 	if err != nil {
 		return nil, err
 	}
+	queriesPerSocket := dnspool.PoolOptionsFrom(options.SmartPool).QueriesPerSocket
 	listenOutside := func(ctx context.Context) (net.PacketConn, error) {
-		return defaultDialer.ListenPacket(ctx, M.Socksaddr{})
+		return portrotate.New(queriesPerSocket, func() (net.PacketConn, error) {
+			return defaultDialer.ListenPacket(ctx, M.Socksaddr{})
+		})
 	}
 	config.ListenPacket = func(ctx context.Context, network, address string) (net.PacketConn, error) {
 		return newSplitPacketConn(ctx, nil, listenOutside)
@@ -207,11 +206,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 				return nil, E.Cause(err, "resolver ", strconv.Quote(candidate.Address), ": with smart_pool write host:port, tcp://host:port, dot://host:port, https://host/path or auto")
 			}
 		}
-		dial, err := dnspool.DialFunc(ctx, options.DialerOptions)
+		poolOptions := dnspool.PoolOptionsFrom(options.SmartPool)
+		dial, err := dnspool.DialFunc(ctx, options.DialerOptions, poolOptions.QueriesPerSocket)
 		if err != nil {
 			return nil, err
 		}
-		poolOptions := dnspool.PoolOptionsFrom(options.SmartPool)
 		// the server holds idle polls before answering them: keep each try at its full timeout,
 		// or the pool drops a held answer as late once it has timed the quick ones
 		poolOptions.FixedAttemptTimeout = true
@@ -225,6 +224,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			return nil, err
 		}
 		out.pool = pool
+		if out.probe, err = soar.NewProbe(config.Zone, serverKey); err != nil {
+			_ = pool.Close()
+			return nil, err
+		}
 		out.candidates = candidates
 		// the client sees the pool as one resolver on the loopback, which reaches the resolvers
 		// (over TCP too) itself; discovered resolvers, if any, are paths of their own. Datagrams
@@ -309,27 +312,35 @@ func (h *Outbound) PostStart() error {
 	h.runDone = done
 	h.mu.Unlock()
 	close(h.ready)
+	var work sync.WaitGroup
+	if h.pool != nil {
+		work.Go(func() { h.fillPool(runCtx) })
+	}
+	if h.pool == nil || h.discover {
+		// The client's own paths, those its discovery finds too, are tested by its handshake, which
+		// otherwise waits for a connection. While no resolver works there may be none, see Status.
+		work.Go(func() { _ = client.Connect(runCtx) })
+	}
 	go func() {
-		defer close(done)
-		if h.pool != nil {
-			h.fillPool(runCtx)
-		}
+		work.Wait()
+		close(done)
 	}()
 	return nil
 }
 
-// fillPool puts the candidate resolvers that answer the probe into the pool, the ones that
-// worked before first, up to poolMaxResolvers working ones, and probes more whenever fewer work.
+// fillPool puts the candidate resolvers that carry the tunnel into the pool, the ones that worked
+// before first, up to poolMaxResolvers working ones, and probes more whenever fewer work.
 func (h *Outbound) fillPool(ctx context.Context) {
 	history := dnspool.LoadHistory(h.cache, poolHistoryKey)
 	history.Sort(h.candidates)
-	qtype := dnspool.QueryType(h.options.PreTestRecordType)
 	discovery := h.options.SmartPool.DiscoveryOptions()
 	h.pool.Fill(ctx, h.logger, dnspool.FillOptions{
 		Candidates: h.candidates,
-		Probe: func(ctx context.Context, address string) error {
-			response, err := dnspool.Probe(ctx, h.logger, address, h.options.PreTestDomain, qtype, h.options.DialerOptions)
-			return dnspool.CheckAnswer(address, response, err)
+		Probe: func(ctx context.Context, candidate dnspool.Candidate) error {
+			if err := dnspool.PreTest(ctx, h.logger, candidate, h.options.PreTestDomain, h.options.PreTestRecordType, h.options.DialerOptions); err != nil {
+				return err
+			}
+			return h.probeTunnel(ctx, candidate.Address)
 		},
 		Want:        orDefault(discovery.Want, poolMaxResolvers),
 		Concurrency: orDefault(discovery.Concurrency, poolProbeConcurrency),
@@ -360,20 +371,24 @@ func (h *Outbound) currentClient() *soar.Client {
 	return h.client
 }
 
-// Status is ready once the session with the server is up; the client opens it at the first
-// connection and again after it ends, so it never reports failed.
+// Status is ready while a connection can be made: the session with the server is up, or a resolver
+// that brought the server's answer back works, through which the next connection opens one. The
+// client opens its session at a connection, the first and the one after it ended. While only an open
+// session counted as ready, the DNS group asked no server through the outbound and its test waited
+// half a minute, so with no app that connects by address nothing opened it (hiddify-app#3136).
 func (h *Outbound) Status() adapter.Status {
-	if client := h.currentClient(); client != nil && client.Established() {
+	if client := h.currentClient(); client != nil && (client.Established() || h.pool.Working() > 0 || h.verifiedPaths(client) > 0) {
 		return adapter.StatusReady
 	}
 	return adapter.StatusConnecting
 }
 
-// verifiedPaths is the number of resolvers that carried an authenticated answer.
-func verifiedPaths(client *soar.Client) int {
+// verifiedPaths is the number of the client's own resolvers, beside the pool's, that carried an
+// authenticated answer.
+func (h *Outbound) verifiedPaths(client *soar.Client) int {
 	n := 0
 	for _, stat := range client.PathStats() {
-		if stat.Verified && !stat.Suspended {
+		if stat.Verified && !stat.Suspended && (h.pool == nil || stat.Resolver != h.pool.Addr()) {
 			n++
 		}
 	}
@@ -449,7 +464,7 @@ func (h *Outbound) DisplayType() string {
 	str := C.ProxyDisplayName(h.Type())
 	active := h.PoolResolvers()
 	if client := h.currentClient(); client != nil {
-		active += verifiedPaths(client)
+		active += h.verifiedPaths(client)
 	}
 	if active == 0 {
 		return str

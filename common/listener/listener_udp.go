@@ -26,6 +26,9 @@ func (l *Listener) ListenUDP() (net.PacketConn, error) {
 }
 
 func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.PacketConn, error) {
+	if l.hMend != nil { //H: ListenTCP opened the socket
+		return l.hPackets, nil //H
+	} //H
 	bindAddr := M.SocksaddrFrom(l.listenOptions.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})), l.listenOptions.ListenPort)
 	listenConfig.Control = control.Append(listenConfig.Control, control.UDPSocketBuffer(UDPSocketBufferSize()))
 	var followInterface func(conn syscall.Conn)
@@ -70,7 +73,7 @@ func (l *Listener) ListenUDPWithConfig(listenConfig net.ListenConfig) (net.Packe
 		followInterface(l.udpConn)
 	}
 	l.logger.Info("udp server started at ", udpConn.LocalAddr())
-	return udpConn, err
+	return l.hMask(udpConn) //H
 }
 
 func (l *Listener) ListenPacket(listenConfig net.ListenConfig, ctx context.Context, network string, address string) (net.PacketConn, error) {
@@ -99,6 +102,10 @@ func (l *Listener) PacketWriter() N.PacketWriter {
 
 func (l *Listener) loopUDPIn() {
 	defer close(l.packetOutboundClosed)
+	if l.hPackets != nil && l.packetHandler != nil { //H
+		l.hLoopUDPIn() //H
+		return         //H
+	} //H
 	if l.oobPacketHandler == nil {
 		if batchHandler, isBatchHandler := l.packetHandler.(adapter.PacketBatchHandler); isBatchHandler {
 			packetConn := sBufio.NewPacketConn(l.udpConn)
@@ -202,6 +209,9 @@ func (l *Listener) loopUDPInBatch(handler adapter.PacketBatchHandler, readWaiter
 
 func (l *Listener) loopUDPOut() {
 	packetConn := sBufio.NewPacketConn(l.udpConn)
+	if l.hPackets != nil { //H
+		packetConn = sBufio.NewPacketConn(l.hPackets) //H
+	} //H
 	batchWriter := sBufio.NewPacketBatchWriter(packetConn)
 	packets := make([]*N.PacketBuffer, 0, udpOutputBatchSize)
 	buffers := make([]*buf.Buffer, 0, udpOutputBatchSize)

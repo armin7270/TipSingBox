@@ -100,7 +100,7 @@ func (w *WARPEndpoint) probeMASQUE(ctx context.Context, profile *warpProfile) (t
 func registerMASQUE(ctx context.Context, self string, profile *option.WARPProfile) (*masque.Config, error) {
 	var config *masque.Config
 	err := withWARPAPI(ctx, self, profile, func(dialer N.Dialer) error {
-		api := cloudflare.NewCloudflareApiDetour(dialer)
+		api := cloudflare.NewCloudflareApiDetour(ctx, dialer)
 		id, token := profile.ID, profile.AuthToken
 		if id == "" || token == "" {
 			device, err := api.CreateProfileLicense(ctx, profile.PrivateKey, profile.License)
@@ -116,11 +116,38 @@ func registerMASQUE(ctx context.Context, self string, profile *option.WARPProfil
 	return config, err
 }
 
+// masqueServerNames are common names on Cloudflare. WARP takes any, and filters block its own.
+var masqueServerNames = []string{
+	"www.cloudflare.com", "cdnjs.cloudflare.com", "imagedelivery.net", "static.cloudflareinsights.com",
+	"developers.cloudflare.com", "blog.cloudflare.com", "speed.cloudflare.com", "dash.cloudflare.com",
+	"consumer-masque.cloudflareclient.com",
+}
+
+// masqueDefaults fills in what a masque block does not say, with how an Aether link connects, which gets through
+// where WARP's own server name and a bare QUIC handshake do not. hiddify-core gives each profile a block, so a block
+// alone must not turn these off; opener "off", a server name and data_check do.
+func masqueDefaults(block *option.WARPMASQUEOptions) option.WARPMASQUEOptions {
+	var options option.WARPMASQUEOptions
+	if block != nil {
+		options = *block
+	}
+	if options.ServerName == "" && len(options.ServerNames) == 0 && !options.TLS.DisableSNI {
+		// a name that is blocked hangs until the time is up, so WARP's own is not the first
+		options.ServerName, options.ServerNames = masqueServerNames[0], masqueServerNames[1:]
+	}
+	if options.Opener == "" {
+		options.Opener = "auto"
+	}
+	if options.DataCheck == nil {
+		options.DataCheck = &option.MASQUEDataCheckOptions{Enabled: true}
+	}
+	return options
+}
+
 // masqueOptions are the settings of the MASQUE tunnel, from the warp endpoint's.
 func masqueOptions(options option.WARPEndpointOptions) option.MASQUEOutboundOptions {
-	if options.MASQUE == nil { // auto mode without a masque block
-		options.MASQUE = &option.WARPMASQUEOptions{}
-	}
+	block := masqueDefaults(options.MASQUE)
+	options.MASQUE = &block
 	return option.MASQUEOutboundOptions{
 		DialerOptions:            options.DialerOptions,
 		MASQUEOutboundTLSOptions: options.MASQUE.TLS,

@@ -48,6 +48,7 @@ type Client struct {
 	initDNSCacheFunc  func() adapter.DNSCacheStore
 	networkManager    adapter.NetworkManager
 	dialObserver      adapter.DialObserver //H: see h_lookup_observer.go
+	bounded           boundedAnswers       //H: see h_answer_lifetime.go
 	logger            logger.ContextLogger
 	cache             *freelru.Cache[dnsCacheKey, *dns.Msg]
 	cacheLock         compatible.Map[dnsExchangeKey, chan struct{}]
@@ -354,6 +355,7 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 		return nil, nil, exchangeDone, E.New("DNS query loopback in transport[", contextTransport, "]")
 	}
 	operation.ctx = adapter.ContextWithDNSTransportTag(interrupt.ContextWithIsExternalConnection(ctx, false), transport.Tag())
+	operation.ctx = c.contextWithAnswerLifetime(operation.ctx) //H
 	if !disableCache && responseChecker != nil && c.rdrc != nil {
 		rejected := c.rdrc.LoadRDRC(transport.Tag(), question.Name, question.Qtype)
 		if rejected {
@@ -386,7 +388,7 @@ func (c *Client) finishExchange(transport adapter.DNSTransport, operation *excha
 	timeToLive := applyResponseOptions(question, response, operation.options)
 	if !disableCache {
 		cacheKey, storable := c.finishCacheKey(transport, operation.cacheKey)
-		if storable {
+		if storable && !c.storeBounded(ctx, cacheKey, response) { //H
 			c.storeCache(cacheKey, response, timeToLive)
 		}
 	}
@@ -530,6 +532,7 @@ func (c *Client) Lookup(ctx context.Context, transport adapter.DNSTransport, dom
 }
 
 func (c *Client) ClearCache() {
+	c.clearBounded() //H
 	if c.cache != nil {
 		c.cache.Purge()
 	}
@@ -627,6 +630,9 @@ func (c *Client) questionCache(ctx context.Context, transport adapter.DNSTranspo
 }
 
 func (c *Client) loadResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
+	if response, timeToLive, isStale := c.loadBounded(key); response != nil { //H
+		return response, timeToLive, isStale //H
+	} //H
 	if c.dnsCache != nil {
 		return c.loadPersistentResponse(key)
 	}
@@ -729,6 +735,7 @@ func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCac
 			timeout = c.timeout
 		}
 		ctx := adapter.ContextWithDNSTransportTag(c.ctx, transport.Tag())
+		ctx = c.contextWithAnswerLifetime(ctx) //H
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		response, err := c.exchangeToTransport(ctx, transport, message)
@@ -746,7 +753,9 @@ func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCac
 			return
 		}
 		timeToLive := applyResponseOptions(key.Question, response, options)
-		c.storeCache(storeKey, response, timeToLive)
+		if !c.storeBounded(ctx, storeKey, response) { //H
+			c.storeCache(storeKey, response, timeToLive)
+		} //H
 		logRefreshedResponse(c.logger, ctx, response, timeToLive)
 	}()
 }
@@ -786,7 +795,7 @@ func (c *Client) exchangeToTransport(ctx context.Context, transport adapter.DNST
 	if rcodeError, ok := errors.AsType[RcodeError](err); ok {
 		return FixedResponseStatus(message, int(rcodeError)), nil
 	}
-	c.observeLookup(transport, message, err) //H
+	c.observeLookup(ctx, transport, message, err) //H
 	return nil, err
 }
 
@@ -801,7 +810,7 @@ func (c *Client) exchangeToTransportAsync(ctx context.Context, transport adapter
 			callback(FixedResponseStatus(message, int(rcodeError)), nil)
 			return
 		}
-		c.observeLookup(transport, message, err) //H
+		c.observeLookup(ctx, transport, message, err) //H
 		callback(nil, err)
 	})
 }

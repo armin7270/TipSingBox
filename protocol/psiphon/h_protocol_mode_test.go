@@ -26,6 +26,22 @@ func TestH_PsiphonProtocolModeAutoKeepsEveryProtocol(t *testing.T) {
 	}
 }
 
+// The LIGHT protocols of the tunnel core need a proxy of their own, which no option gives: no mode
+// tries them, and the core leaves them out of a list that names none.
+func TestH_PsiphonModesLeaveLightOut(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"auto", "direct", "cdn", "inproxy"} {
+		config, err := buildConfig(psiphonModeOptions(mode, ""), defaultEstablishTunnelTimeout, "psiphon")
+		require.NoError(t, err)
+		require.False(t, protocol.TunnelProtocols(config.LimitTunnelProtocols).HasLightTunnelProtocols(), mode)
+		require.False(t, config.EnablePersonalLightProxyTunnels, mode)
+		require.False(t, config.EnableLightProxyFallback, mode)
+	}
+	for _, tunnelProtocol := range protocol.LightTunnelProtocols {
+		require.Contains(t, []string(protocol.DefaultDisabledTunnelProtocols), tunnelProtocol)
+	}
+}
+
 func TestH_PsiphonProtocolModeDirect(t *testing.T) {
 	t.Parallel()
 	config, err := buildConfig(psiphonModeOptions("direct", ""), defaultEstablishTunnelTimeout, "psiphon")
@@ -89,7 +105,7 @@ func TestH_PsiphonProtocolModeRejected(t *testing.T) {
 func TestH_PsiphonProtocolModeFiltersTheChainedProtocols(t *testing.T) {
 	t.Parallel()
 	options := psiphonModeOptions("cdn", "")
-	options.Detour = "proxy"
+	options.Detour = option.OutboundReference{Tag: "proxy"}
 	config, err := buildConfig(options, defaultEstablishTunnelTimeout, "psiphon")
 	require.NoError(t, err)
 	for _, tunnelProtocol := range config.LimitTunnelProtocols {
@@ -111,13 +127,13 @@ func TestH_PsiphonObfuscatedServerListRootURL(t *testing.T) {
 func TestH_PsiphonInproxyNeedsTheFirstHop(t *testing.T) {
 	t.Parallel()
 	options := psiphonModeOptions("inproxy", "")
-	options.Detour = "proxy"
+	options.Detour = option.OutboundReference{Tag: "proxy"}
 	h := &Outbound{ctx: context.Background(), options: options, logger: log.NewNOPFactory().Logger()}
 	require.ErrorContains(t, h.checkInproxyFirstHop(), "first hop")
-	h.options.Detour = ""
+	h.options.Detour = option.OutboundReference{}
 	require.NoError(t, h.checkInproxyFirstHop())
 	h.options = psiphonModeOptions("cdn", "")
-	h.options.Detour = "proxy"
+	h.options.Detour = option.OutboundReference{Tag: "proxy"}
 	require.NoError(t, h.checkInproxyFirstHop(), "only in-proxy needs it")
 }
 

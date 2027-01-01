@@ -3,8 +3,11 @@ package httpmask
 import (
 	"io"
 	"net"
+	"os" //H
 	"sync"
 	"time"
+
+	"github.com/sagernet/sing-box/transport/sudoku/pool"
 )
 
 // queuedConn provides a net.Conn-like interface backed by internal channels.
@@ -27,11 +30,15 @@ type queuedConn struct {
 	readEOFOnce   sync.Once
 	readMu        sync.Mutex
 
-	mu         sync.Mutex
-	readBuf    []byte
-	closeErr   error
-	localAddr  net.Addr
-	remoteAddr net.Addr
+	mu          sync.Mutex
+	readBuf     []byte // unread tail of readPayload
+	readPayload []byte
+	closeErr    error
+	localAddr   net.Addr
+	remoteAddr  net.Addr
+
+	readDeadline  pipeDeadline //H
+	writeDeadline pipeDeadline //H
 }
 
 const queuedConnPayloadQueueDepth = 64
@@ -46,6 +53,9 @@ func newQueuedConn() queuedConn {
 		readEOF:     make(chan struct{}),
 		localAddr:   &net.TCPAddr{},
 		remoteAddr:  &net.TCPAddr{},
+
+		readDeadline:  makePipeDeadline(), //H
+		writeDeadline: makePipeDeadline(), //H
 	}
 }
 
@@ -135,29 +145,56 @@ func (c *queuedConn) closedErr() error {
 func (c *queuedConn) Read(b []byte) (n int, err error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+	if isClosedPipeChan(c.readDeadline.wait()) { //H
+		return 0, os.ErrDeadlineExceeded //H
+	} //H
 
 	if len(c.readBuf) == 0 {
 		select {
-		case c.readBuf = <-c.rxc:
+		case p := <-c.rxc:
+			c.startPayload(p)
 		default:
 		}
 	}
 	if len(c.readBuf) == 0 {
 		select {
-		case c.readBuf = <-c.rxc:
+		case p := <-c.rxc:
+			c.startPayload(p)
 		case <-c.readEOF:
 			select {
-			case c.readBuf = <-c.rxc:
+			case p := <-c.rxc:
+				c.startPayload(p)
 			default:
 				return 0, io.EOF
 			}
 		case <-c.closed:
 			return 0, c.closedErr()
+		case <-c.readDeadline.wait(): //H
+			return 0, os.ErrDeadlineExceeded //H
 		}
 	}
 	n = copy(b, c.readBuf)
 	c.readBuf = c.readBuf[n:]
+	if len(c.readBuf) == 0 {
+		recyclePayload(c.readPayload)
+		c.readPayload = nil
+	}
 	return n, nil
+}
+
+// startPayload makes p the payload being read, recycling the previous one.
+func (c *queuedConn) startPayload(p []byte) {
+	recyclePayload(c.readPayload)
+	c.readPayload = p
+	c.readBuf = p
+}
+
+// recyclePayload returns a fully read payload to the pool when it is a whole pull chunk; the receiving conn is the
+// only reference to it by then.
+func recyclePayload(p []byte) {
+	if cap(p) == streamPullChunkBytes {
+		_ = pool.Put(p)
+	}
 }
 
 func (c *queuedConn) Write(b []byte) (n int, err error) {
@@ -173,6 +210,8 @@ func (c *queuedConn) Write(b []byte) (n int, err error) {
 			return len(b), nil
 		case <-c.closed:
 			return 0, c.closedErr()
+		case <-c.writeDeadline.wait(): //H
+			return 0, os.ErrDeadlineExceeded //H
 		}
 	}
 
@@ -186,6 +225,8 @@ func (c *queuedConn) Write(b []byte) (n int, err error) {
 	select {
 	case <-c.writeClosed:
 		return 0, io.ErrClosedPipe
+	case <-c.writeDeadline.wait(): //H
+		return 0, os.ErrDeadlineExceeded //H
 	default:
 	}
 	select {
@@ -193,12 +234,26 @@ func (c *queuedConn) Write(b []byte) (n int, err error) {
 		return len(b), nil
 	case <-c.closed:
 		return 0, c.closedErr()
+	case <-c.writeDeadline.wait(): //H
+		return 0, os.ErrDeadlineExceeded //H
 	}
 }
 
 func (c *queuedConn) LocalAddr() net.Addr  { return c.localAddr }
 func (c *queuedConn) RemoteAddr() net.Addr { return c.remoteAddr }
 
-func (c *queuedConn) SetDeadline(time.Time) error      { return nil }
-func (c *queuedConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *queuedConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *queuedConn) SetDeadline(t time.Time) error { //H
+	c.readDeadline.set(t)  //H
+	c.writeDeadline.set(t) //H
+	return nil             //H
+} //H
+
+func (c *queuedConn) SetReadDeadline(t time.Time) error { //H
+	c.readDeadline.set(t) //H
+	return nil            //H
+} //H
+
+func (c *queuedConn) SetWriteDeadline(t time.Time) error { //H
+	c.writeDeadline.set(t) //H
+	return nil             //H
+} //H

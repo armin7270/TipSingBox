@@ -3,6 +3,8 @@ package box
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"net"
 	"slices"
 	"sort"
 	"strings"
@@ -21,7 +23,9 @@ import (
 
 // H: hot reload: apply new options to a running box without restarting it.
 //
-// Reloadable: outbounds, endpoints, inbounds (TUN too: closed, then opened again), DNS
+// Reloadable: outbounds, endpoints, inbounds (TUN too: closed, then opened again; one with only other
+// "users" keeps running and its other users stay connected, see adapter.LiveUsersInbound and
+// adapter.LiveUsersEndpoint), DNS
 // servers/rules/final, route rules/rule_set/final, the log level, and the monitoring's keep top,
 // interval, idle timeout, jitter measuring and test URLs. Anything else must stay the same (see
 // CheckHotReload).
@@ -41,7 +45,8 @@ type HotReloadResult struct {
 	Outbounds  HotReloadChanges // outbounds and endpoints
 	DNSServers HotReloadChanges
 	Inbounds   HotReloadChanges
-	RouteRules bool // route rules or rule-sets were reloaded
+	Users      []string // inbounds and endpoints that took a new list of users and kept running
+	RouteRules bool     // route rules or rule-sets were reloaded
 	DNSRules   bool
 	RouteFinal bool
 	DNSFinal   bool
@@ -57,7 +62,7 @@ type HotReloadResult struct {
 
 // IsEmpty says that nothing has to be rebuilt; a new log level is set either way.
 func (r HotReloadResult) IsEmpty() bool {
-	return r.Outbounds.IsEmpty() && r.DNSServers.IsEmpty() && r.Inbounds.IsEmpty() &&
+	return r.Outbounds.IsEmpty() && r.DNSServers.IsEmpty() && r.Inbounds.IsEmpty() && len(r.Users) == 0 &&
 		!r.RouteRules && !r.DNSRules && !r.RouteFinal && !r.DNSFinal && !r.KeepTop && !r.MonitoringSchedule && !r.MonitoringURLs
 }
 
@@ -74,26 +79,40 @@ func (s *Box) HotReloadWithResult(ctx context.Context, options *option.Options) 
 		return HotReloadResult{}, E.New("missing options")
 	}
 	s.reloadAccess.Lock()
-	defer s.reloadAccess.Unlock()
-	plan, err := planHotReload(s.ctx, s.runningOptions, *options)
+	defer s.hReloaded()
+	if s.released.Load() {
+		return HotReloadResult{}, net.ErrClosed
+	}
+	if s.halfReloaded {
+		return HotReloadResult{}, errHalfReloaded
+	}
+	plan, err := planHotReload(s.ctx, s.runningOptions, *options, s.prepareLiveUsers)
 	if err != nil {
 		return HotReloadResult{}, err
+	}
+	if !plan.result.IsEmpty() && s.hUsesDerivedOutbounds(options) {
+		return HotReloadResult{}, errDerivedOutbounds
 	}
 	if plan.result.LogLevel {
 		s.logFactory.SetLevel(plan.logLevel)
 	}
 	if !plan.result.IsEmpty() {
 		if err = s.applyHotReload(ctx, plan); err != nil {
+			s.halfReloaded = plan.touched
 			return plan.result, err
 		}
 		s.logger.Info("hot reloaded: outbounds ", changesSummary(plan.result.Outbounds),
 			", dns servers ", changesSummary(plan.result.DNSServers),
-			", inbounds ", changesSummary(plan.result.Inbounds),
+			", inbounds ", changesSummary(plan.result.Inbounds), ", new users for ", len(plan.result.Users),
 			", route rules ", plan.result.RouteRules, ", dns rules ", plan.result.DNSRules)
 	}
 	s.runningOptions = *options
 	return plan.result, nil
 }
+
+// errHalfReloaded: what runs is neither the config before a hot reload that failed nor the one after it, so what a new one
+// differs in is not known. Going back to the old config changed nothing, and removed users stayed.
+var errHalfReloaded = E.New("a hot reload failed after it had changed something: restart to apply a config")
 
 func changesSummary(changes HotReloadChanges) string {
 	return F.ToString(len(changes.Created), " created, ", len(changes.Replaced), " replaced, ", len(changes.Removed), " removed")
@@ -129,7 +148,7 @@ func CheckHotReload(ctx context.Context, oldOptions, newOptions option.Options) 
 
 	oldRoute, newRoute := common.PtrValueOrDefault(oldOptions.Route), common.PtrValueOrDefault(newOptions.Route)
 	for _, route := range []*option.RouteOptions{&oldRoute, &newRoute} {
-		route.Rules, route.RuleSet, route.Final = nil, nil, ""
+		route.Rules, route.RuleSet, route.Final = nil, nil, option.OutboundReference{}
 	}
 	keys, err = changedKeys(ctx, &oldRoute, &newRoute)
 	if err != nil {
@@ -270,12 +289,12 @@ type hotReloadItem struct {
 	typ     string
 	options any
 	// what to create for an outbound or endpoint: typ and options, or the stand-in of a lazy one
-	// (lazyOutbound, lazyEndpoint)
-	createType    string
-	createOptions any
-	content       []byte
-	dependencies  []string
-	index         int
+	// (lazyOutbound, lazyEndpoint); nil for the other kinds. Asked only of what is created: finding it out
+	// reads the whole options
+	toCreate     func() (string, any)
+	content      [sha256.Size]byte // of its JSON: the text of a long profile is over 1 MB, twice
+	dependencies []string
+	index        int
 }
 
 type hotReloadItems map[string]*hotReloadItem
@@ -291,7 +310,7 @@ func (items hotReloadItems) add(ctx context.Context, item *hotReloadItem, value 
 	if err != nil {
 		return E.Cause(err, "marshal ", item.kind, " ", item.tag)
 	}
-	item.content = content
+	item.content = sha256.Sum256(content)
 	switch item.kind {
 	case hotReloadOutbound, hotReloadEndpoint:
 		item.dependencies = outboundDependencies(content)
@@ -307,7 +326,7 @@ func outboundItems(ctx context.Context, options option.Options) (hotReloadItems,
 	for i := range options.Outbounds {
 		outbound := &options.Outbounds[i]
 		item := &hotReloadItem{kind: hotReloadOutbound, tag: outbound.Tag, typ: outbound.Type, options: outbound.Options, index: i}
-		item.createType, item.createOptions = lazyOutbound(ctx, *outbound)
+		item.toCreate = func() (string, any) { return lazyOutbound(ctx, *outbound) }
 		if err := items.add(ctx, item, outbound); err != nil {
 			return nil, err
 		}
@@ -315,11 +334,11 @@ func outboundItems(ctx context.Context, options option.Options) (hotReloadItems,
 	for i := range options.Endpoints {
 		endpoint := &options.Endpoints[i]
 		item := &hotReloadItem{kind: hotReloadEndpoint, tag: endpoint.Tag, typ: endpoint.Type, options: endpoint.Options, index: i}
-		created := *endpoint
-		if created.Tag == "" {
-			created.Tag = F.ToString(i) // as New does
+		item.toCreate = func() (string, any) {
+			created := *endpoint
+			created.Tag = item.tag // also when it has none: add numbers it, as New does
+			return lazyEndpoint(ctx, created)
 		}
-		item.createType, item.createOptions = lazyEndpoint(ctx, created)
 		if err := items.add(ctx, item, endpoint); err != nil {
 			return nil, err
 		}
@@ -355,6 +374,9 @@ func inboundItems(ctx context.Context, options option.Options) (hotReloadItems, 
 // outboundDependencies returns the tags an outbound/endpoint uses: every "detour" (also nested,
 // e.g. a WARP profile's) and a group's "outbounds".
 func outboundDependencies(content []byte) []string {
+	if !bytes.Contains(content, []byte(`"detour"`)) && !bytes.Contains(content, []byte(`"outbounds"`)) {
+		return nil
+	}
 	var value any
 	if json.Unmarshal(content, &value) != nil {
 		return nil
@@ -365,7 +387,7 @@ func outboundDependencies(content []byte) []string {
 		switch v := value.(type) {
 		case map[string]any:
 			for key, field := range v {
-				if detour, ok := field.(string); ok && key == "detour" && detour != "" {
+				if detour := referenceTag(field); key == "detour" && detour != "" {
 					dependencies = append(dependencies, detour)
 				} else {
 					walk(field)
@@ -378,7 +400,17 @@ func outboundDependencies(content []byte) []string {
 		}
 	}
 	walk(value)
-	return append(dependencies, stringList(content, "outbounds")...)
+	fields, _ := value.(map[string]any)
+	return append(dependencies, stringsOf(fields["outbounds"])...)
+}
+
+// referenceTag is the tag of an outbound reference: a tag, or an object with one and parameters.
+func referenceTag(field any) string {
+	if reference, isObject := field.(map[string]any); isObject {
+		field = reference["tag"]
+	}
+	tag, _ := field.(string)
+	return tag
 }
 
 // stringList returns a top-level string list field (a group's members).
@@ -387,10 +419,15 @@ func stringList(content []byte, key string) []string {
 	if json.Unmarshal(content, &fields) != nil {
 		return nil
 	}
-	values, _ := fields[key].([]any)
+	return stringsOf(fields[key])
+}
+
+// stringsOf returns the strings of a decoded JSON list.
+func stringsOf(field any) []string {
+	values, _ := field.([]any)
 	var list []string
 	for _, value := range values {
-		if tag, ok := value.(string); ok {
+		if tag := referenceTag(value); tag != "" {
 			list = append(list, tag)
 		}
 	}
@@ -412,7 +449,7 @@ func diffItems(oldItems, newItems hotReloadItems, changes *HotReloadChanges) (*h
 		switch {
 		case !existed:
 			changes.Created = append(changes.Created, tag)
-		case old.kind != item.kind || !bytes.Equal(old.content, item.content):
+		case old.kind != item.kind || old.content != item.content:
 			changes.Replaced = append(changes.Replaced, tag)
 		default:
 			continue
@@ -502,11 +539,17 @@ type hotReloadPlan struct {
 	dnsServers  *hotReloadDiff
 	inbounds    *hotReloadDiff
 	newOptions  option.Options
-	ruleSetsNew bool      // the route rule-sets changed, so DNS rules must be rebuilt too
-	logLevel    log.Level // the new level, when result.LogLevel
+	updateUsers []func() error // of the endpoints that keep running
+
+	touched bool // something is changed already, so a failure leaves neither the old config nor the new one
+
+	liveInbounds map[string]bool // the inbounds that took a new list of users, see updateLiveUsers
+	ruleSetsNew  bool            // the route rule-sets changed, so DNS rules must be rebuilt too
+	logLevel     log.Level       // the new level, when result.LogLevel
 }
 
-func planHotReload(ctx context.Context, oldOptions, newOptions option.Options) (*hotReloadPlan, error) {
+// prepareUsers returns what gives an endpoint the users of its new options, or nil when it has to be replaced.
+func planHotReload(ctx context.Context, oldOptions, newOptions option.Options, prepareUsers func(old, new *hotReloadItem) (func() error, error)) (*hotReloadPlan, error) {
 	if err := CheckHotReload(ctx, oldOptions, newOptions); err != nil {
 		return nil, err
 	}
@@ -520,6 +563,22 @@ func planHotReload(ctx context.Context, oldOptions, newOptions option.Options) (
 		if err != nil {
 			return nil, err
 		}
+		for tag, item := range newItems {
+			old, existed := oldItems[tag]
+			if !existed || item.kind != hotReloadEndpoint || old.kind != item.kind || old.content == item.content {
+				continue
+			}
+			update, err := prepareUsers(old, item)
+			if err != nil {
+				return nil, E.Cause(err, "users of endpoint ", tag)
+			}
+			if update != nil {
+				old.content = item.content // for the diff nothing changed: what goes through it stays too
+				plan.result.Users = append(plan.result.Users, tag)
+				plan.updateUsers = append(plan.updateUsers, update)
+			}
+		}
+		sort.Strings(plan.result.Users)
 		return diffItems(oldItems, newItems, changes)
 	}
 	var err error
@@ -544,7 +603,7 @@ func planHotReload(ctx context.Context, oldOptions, newOptions option.Options) (
 	}
 	plan.ruleSetsNew = ruleSetsChanged
 	plan.result.RouteRules = ruleSetsChanged || rulesChanged
-	plan.result.RouteFinal = oldRoute.Final != newRoute.Final
+	plan.result.RouteFinal = oldRoute.Final.Tag != newRoute.Final.Tag
 
 	oldDNS, newDNS := common.PtrValueOrDefault(oldOptions.DNS), common.PtrValueOrDefault(newOptions.DNS)
 	dnsRulesChanged, err := contentChanged(ctx, oldDNS.Rules, newDNS.Rules)
@@ -667,6 +726,9 @@ type hotReloadSelector interface {
 }
 
 func (s *Box) applyHotReload(ctx context.Context, plan *hotReloadPlan) error {
+	beforeInbounds := plan.result
+	beforeInbounds.Inbounds, beforeInbounds.Users = HotReloadChanges{}, nil
+	plan.touched = !beforeInbounds.IsEmpty() // the inbounds are the last ones, see updateLiveUsers
 	outbounds := plan.outbounds
 	// a tag that moves between outbound and endpoint first leaves its old manager
 	for tag, old := range outbounds.oldItems {
@@ -724,7 +786,7 @@ func (s *Box) applyHotReload(ctx context.Context, plan *hotReloadPlan) error {
 	// also when the outbounds changed under the same final: the default holds the instance, and
 	// replacing an endpoint does not tell the outbound manager, so it kept the closed one
 	if plan.result.RouteFinal || !plan.result.Outbounds.IsEmpty() {
-		if err := s.outbound.SetDefaultTag(newRoute.Final); err != nil {
+		if err := s.outbound.SetDefaultTag(newRoute.Final.Tag); err != nil {
 			return err
 		}
 	}
@@ -734,12 +796,25 @@ func (s *Box) applyHotReload(ctx context.Context, plan *hotReloadPlan) error {
 	for _, tag := range plan.result.DNSServers.Removed {
 		s.hotReloadRemove(plan.dnsServers.oldItems[tag])
 	}
-	// inbounds: the old one goes first, so a changed inbound can listen on the same port
+	if !plan.result.DNSServers.IsEmpty() || plan.result.DNSFinal {
+		// the cached answers are of the servers before: names stayed unfiltered for a day after the user
+		// chose a filtering server
+		s.dnsRouter.ClearCache()
+	}
+	// servers: one with nothing new but its users keeps running. Of the other inbounds the old one goes
+	// first, so a changed inbound can listen on the same port
 	inbounds := plan.inbounds
+	if err := s.updateLiveUsers(plan); err != nil {
+		return err
+	}
+	plan.touched = true
 	for _, tag := range append(append([]string(nil), plan.result.Inbounds.Removed...), plan.result.Inbounds.Replaced...) {
 		s.hotReloadRemove(inbounds.oldItems[tag])
 	}
 	for _, tag := range inbounds.order {
+		if plan.liveInbounds[tag] { // not plan.result.Users: an endpoint in it may have the same tag
+			continue
+		}
 		if err := s.hotReloadCreate(inbounds.newItems[tag]); err != nil {
 			return err
 		}
@@ -749,6 +824,11 @@ func (s *Box) applyHotReload(ctx context.Context, plan *hotReloadPlan) error {
 			if selector, isSelector := outbound.(hotReloadSelector); isSelector {
 				selector.SelectOutbound(selected)
 			}
+		}
+	}
+	if plan.result.RouteRules || plan.result.RouteFinal || !plan.result.Outbounds.IsEmpty() {
+		if monitor := monitoring.Get(s.ctx); monitor != nil {
+			monitor.ForgetRoutes()
 		}
 	}
 	if !plan.result.Outbounds.IsEmpty() {
@@ -804,14 +884,14 @@ func (s *Box) hotReloadCreate(item *hotReloadItem) error {
 		}
 		return nil
 	}
-	ctx := adapter.WithContext(s.ctx, &adapter.InboundContext{Outbound: item.tag})
 	create := s.outbound.Create
 	if item.kind == hotReloadEndpoint {
 		create = s.endpoint.Create
 	}
-	createType, createOptions := item.typ, item.options
-	if item.createType != "" {
-		createType, createOptions = item.createType, item.createOptions
+	createType, createOptions := item.toCreate()
+	ctx := s.ctx
+	if item.kind != hotReloadOutbound || createType != C.TypeHLazy { // as in New: an outbound's stand-in adds it later
+		ctx = adapter.WithContext(ctx, &adapter.InboundContext{Outbound: item.tag})
 	}
 	err = create(ctx, s.router, logger, item.tag, createType, createOptions)
 	if err == nil {

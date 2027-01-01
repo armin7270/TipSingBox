@@ -41,6 +41,7 @@ type ClientEndpoint struct {
 	onDemand      bool
 	deviceStarted bool
 	configuration common.TypedValue[tunnelConfiguration]
+	tracker       adapter.StatusTracker //H
 }
 
 type tunnelConfiguration struct {
@@ -98,6 +99,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		Dialer:                 outboundDialer,
 		TLS:                    tlsConfig,
 		Host:                   options.Host,
+		Path:                   options.Path, //H
 		Username:               options.Username,
 		Password:               options.Password,
 		Identity:               options.Identity,
@@ -180,6 +182,7 @@ func (c *ClientEndpoint) configureTunnel(configuration sstp.TunnelConfiguration)
 		searchDomains:  searchDomains,
 		routes:         *routeSet,
 	})
+	c.tunnelReady() //H
 	return nil
 }
 

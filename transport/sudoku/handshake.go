@@ -6,11 +6,13 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/hex"
+	"errors" //H
 	"fmt"
 	"io"
 	"net"
 	"strings"
 	"sync"
+	"syscall" //H
 	"time"
 
 	"github.com/sagernet/sing-box/transport/sudoku/crypto"
@@ -217,7 +219,8 @@ func (c *directionalConn) CloseWrite() error {
 	if err := closeWrite(c.writer); err != nil && firstErr == nil {
 		firstErr = err
 	}
-	if err := closeWrite(c.Conn); err != nil && firstErr == nil {
+	//H: the writer is mostly this same socket: macOS and iOS answer the second shutdown with ENOTCONN
+	if err := closeWrite(c.Conn); err != nil && !errors.Is(err, syscall.ENOTCONN) && firstErr == nil { //H
 		firstErr = err
 	}
 	return firstErr
@@ -526,7 +529,7 @@ func ReadServerSession(conn net.Conn, meta *HandshakeMeta) (*ServerSession, erro
 	case KIPTypeStartMux:
 		return &ServerSession{Conn: conn, Type: SessionTypeMultiplex, UserHash: userHash}, nil
 	case KIPTypeOpenTCP:
-		target, err := DecodeAddress(bytes.NewReader(first.Payload))
+		target, err := DecodeAddress(first.Payload)
 		if err != nil {
 			return nil, fmt.Errorf("decode target address failed: %w", err)
 		}

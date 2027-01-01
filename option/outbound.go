@@ -94,9 +94,13 @@ type DialerOptionsWrapper interface {
 }
 
 type DialerOptions struct {
-	Detour string `json:"detour,omitempty" reference:"outbound"`
+	Detour OutboundReference `json:"detour,omitzero"`
 	// H: Xray-style finalmask applied to the connections this dialer opens
 	FinalMask *FinalMaskOptions `json:"finalmask,omitempty"`
+	// H: repairs what the line loses, see MendOptions
+	Mend *MendOptions `json:"mend,omitempty"`
+	// H: what of the proxy's link could not be read, see FieldError
+	FieldErrors []FieldError `json:"field_errors,omitempty"`
 	// H: dialer-level TLS ClientHello fragmentation (size/sleep). Distinct from
 	// route-action tls_fragment (bool) and tls.fragment (bool).
 	TLSFragment TLSFragmentOptions `json:"tls_fragment,omitempty"`
@@ -115,6 +119,7 @@ type AbstractDialerOptions struct {
 	ConnectTimeout             badoption.Duration                `json:"connect_timeout,omitempty"`
 	TCPFastOpen                bool                              `json:"tcp_fast_open,omitempty"`
 	TCPMultiPath               bool                              `json:"tcp_multi_path,omitempty"`
+	TCPCongestion              string                            `json:"tcp_congestion,omitempty"` // H: bbr where there is one when empty, "system" leaves the system's
 	DisableTCPKeepAlive        bool                              `json:"disable_tcp_keep_alive,omitempty"`
 	TCPKeepAlive               badoption.Duration                `json:"tcp_keep_alive,omitempty"`
 	TCPKeepAliveInterval       badoption.Duration                `json:"tcp_keep_alive_interval,omitempty"`

@@ -92,7 +92,7 @@ func (e *Endpoint) CompleteAuthChallenge(challengeID string, response adapter.VP
 		}
 		authResponse.Browser = browserResult
 	}
-	return authChallengeError(e.client.CompleteAuthChallenge(challengeID, authResponse))
+	return e.completeAuthChallenge(challengeID, authResponse) //H
 }
 
 func (e *Endpoint) CancelAuthChallenge(challengeID string) error {
@@ -119,7 +119,7 @@ func (e *Endpoint) notifyStatusUpdatedLocked() {
 
 func (e *Endpoint) setTerminalError(err error) {
 	e.statusAccess.Lock()
-	e.terminalError = err.Error()
+	e.terminalError = terminalErrorText(err) //H
 	e.notifyStatusUpdatedLocked()
 	e.statusAccess.Unlock()
 }
@@ -138,6 +138,7 @@ func (e *Endpoint) watchAuthForms(ctx context.Context) {
 			}
 		}
 		e.notifyStatusUpdated()
+		adapter.AuthChallengeChanged() //H
 		select {
 		case <-ctx.Done():
 			return

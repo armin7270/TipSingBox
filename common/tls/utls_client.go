@@ -87,8 +87,9 @@ func (c *UTLSClientConfig) Client(conn net.Conn) (Conn, error) {
 	if c.tricks != nil && config.ServerName != "" { //H
 		config.ServerName = c.tricks.serverName(config.ServerName) //H
 	} //H
-	uConn, err := c.hUClient(conn, config) //H: the fingerprint, edited for padding and ECH
-	if err != nil {                        //H
+	config.DynamicRecordSizingDisabled = true //H: a browser does not start with small records
+	uConn, err := c.hUClient(conn, config)    //H: the fingerprint, edited for padding and ECH
+	if err != nil {                           //H
 		return nil, err //H
 	} //H
 	return &utlsALPNWrapper{utlsConnWrapper{uConn}, c.config.NextProtos}, nil //H
@@ -190,6 +191,9 @@ func (c *utlsALPNWrapper) HandshakeContext(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := hPrepareGhost(c.UConn); err != nil { //H
+		return err //H
+	} //H
 	return c.utlsConnWrapper.HandshakeContext(ctx)
 }
 
@@ -198,14 +202,9 @@ func NewUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 }
 
 func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool, domainResolver *option.DomainResolveOptions, directResolver bool) (Config, error) {
-	var serverName string
-	if options.ServerName != "" {
-		serverName = options.ServerName
-	} else if serverAddress != "" {
-		serverName = serverAddress
-	}
-	if serverName == "" && !options.Insecure && !allowEmptyServerName {
-		return nil, errMissingServerName
+	serverName, err := resolveServerName(serverAddress, options, allowEmptyServerName)
+	if err != nil {
+		return nil, err
 	}
 
 	var tlsConfig utls.Config
@@ -385,7 +384,7 @@ func init() {
 }
 
 func uTLSClientHelloID(name string) (utls.ClientHelloID, error) {
-	switch name {
+	switch strings.ToLower(name) { //H: in any case, as Xray
 	case "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk":
 		fallthrough
 	case "chrome", "":

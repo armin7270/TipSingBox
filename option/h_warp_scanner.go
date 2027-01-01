@@ -3,6 +3,7 @@ package option
 import (
 	"net/netip"
 	"strconv"
+	"strings"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
@@ -17,7 +18,8 @@ type WARPScannerOptions struct {
 	// Mode is a set of defaults for the fields left empty: "" for none, or "stealth" (see
 	// WARPScanModeStealth).
 	Mode WARPScanMode `json:"mode,omitempty"`
-	// Ports to probe; the profile's ports (WireGuard) or warpscan.MASQUEPorts (MASQUE) when empty.
+	// Ports are the only ports probed or used, for the saved endpoints and the last way too; the
+	// profile's ports (WireGuard) or warpscan.MASQUEPorts (MASQUE) when empty.
 	Ports badoption.Listable[uint16] `json:"ports,omitempty"`
 	// PortOrder is the order of the ports among the new endpoints of a round (see
 	// WARPScanPortOrder); a random mix when empty.
@@ -27,6 +29,12 @@ type WARPScannerOptions struct {
 	// ExcludeAddresses are never probed nor used: an address excludes all its ports, an
 	// address and port only that port.
 	ExcludeAddresses badoption.Listable[WARPScanExclude] `json:"exclude_addresses,omitempty"`
+	// Colos are the only Cloudflare data centers whose endpoints are used, by IATA airport code
+	// ("FRA"); all when empty. ExcludeColos are never used, also when they are in Colos. An address
+	// leads to a data center by the network's routes, so each range that answers is asked which one
+	// (see edgescan.ColoFilter). One that does not say is used, unless Colos is set.
+	Colos        badoption.Listable[WARPScanColo] `json:"colos,omitempty"`
+	ExcludeColos badoption.Listable[WARPScanColo] `json:"exclude_colos,omitempty"`
 	// MaxRTT is the slowest handshake accepted; 1s when zero.
 	MaxRTT badoption.Duration `json:"max_rtt,omitempty"`
 	// Timeout is the time a single probe waits for its handshake; 2s when zero.
@@ -34,7 +42,8 @@ type WARPScannerOptions struct {
 	// Count is the most addresses probed in one round of a scan; 64 when zero.
 	Count int `json:"count,omitempty"`
 	// Concurrency is the number of probes run at once; 8 on Android and iOS, 32 elsewhere, when
-	// zero.
+	// zero. MASQUE scans without it run at most 4 at once, all the outbounds together (see
+	// warpscan.MASQUELimit).
 	Concurrency int `json:"concurrency,omitempty"`
 	// ProbeInterval is the least time between the starts of two probes of a scan, and
 	// ProbeJitter a random extra of up to that much each time; no pacing when zero.
@@ -151,7 +160,40 @@ func (e WARPScanExclude) Parse() (netip.Addr, uint16, error) {
 	return addrPort.Addr().Unmap(), addrPort.Port(), nil
 }
 
-// Check fails on a mode, port order or excluded address the scanner does not know.
+// WARPScanColo is a data center of Cloudflare, by the IATA code of its airport, in either case.
+type WARPScanColo string
+
+func (c *WARPScanColo) UnmarshalJSON(content []byte) error {
+	var value string
+	if err := json.Unmarshal(content, &value); err != nil {
+		return err
+	}
+	colo := WARPScanColo(strings.ToUpper(value))
+	if err := colo.Check(); err != nil {
+		return err
+	}
+	*c = colo
+	return nil
+}
+
+// Check fails on what is no airport code.
+func (c WARPScanColo) Check() error {
+	valid := len(c) == 3
+	for _, letter := range []byte(c) {
+		valid = valid && (letter >= 'A' && letter <= 'Z' || letter >= 'a' && letter <= 'z')
+	}
+	if !valid {
+		return E.New("scanner: ", strconv.Quote(string(c)), ` is not an airport code of three letters, such as "FRA"`)
+	}
+	return nil
+}
+
+// FiltersColos reports whether the options leave data centers out.
+func (o *WARPScannerOptions) FiltersColos() bool {
+	return o != nil && (len(o.Colos) > 0 || len(o.ExcludeColos) > 0)
+}
+
+// Check fails on a mode, port order, excluded address or data center the scanner does not know.
 func (o *WARPScannerOptions) Check() error {
 	if o == nil {
 		return nil
@@ -165,6 +207,13 @@ func (o *WARPScannerOptions) Check() error {
 	for _, exclude := range o.ExcludeAddresses {
 		if _, _, err := exclude.Parse(); err != nil {
 			return err
+		}
+	}
+	for _, colos := range []badoption.Listable[WARPScanColo]{o.Colos, o.ExcludeColos} {
+		for _, colo := range colos {
+			if err := colo.Check(); err != nil {
+				return err
+			}
 		}
 	}
 	if o.ProbeInterval < 0 || o.ProbeJitter < 0 {

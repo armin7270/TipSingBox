@@ -26,14 +26,14 @@ const (
 
 // followDetourMoves follows a group detour for the current start.
 func (w *WARPEndpoint) followDetourMoves(done <-chan struct{}) {
-	if w.options.Detour == "" {
+	if w.options.Detour.Tag == "" {
 		return
 	}
 	outboundManager := service.FromContext[adapter.OutboundManager](w.ctx)
 	if outboundManager == nil {
 		return
 	}
-	detour, loaded := outboundManager.Outbound(w.options.Detour)
+	detour, loaded := outboundManager.Outbound(w.options.Detour.Tag)
 	if !loaded {
 		return
 	}
@@ -164,6 +164,7 @@ func (w *WARPEndpoint) adopt(candidate *WARPEndpoint) error {
 		w.failover, w.profile, w.scanStatusOf = failover, profile, scanStatusOf
 		w.peerPlan = plan // the port rotation makes its endpoints with it
 		session.failover = failover
+		w.unconfirmed.Store(false) // it is moved to once it is ready
 	})
 	w.replaceAccess.Unlock()
 	if !adopted { // closed meanwhile
@@ -211,5 +212,5 @@ func (w *WARPEndpoint) runChecks(session *warpSession) {
 		}
 		go w.rotatePorts(done, config, peerAddr, ports, current)
 	}
-	go w.watchHealth(done)
+	go w.watchHealth(session)
 }

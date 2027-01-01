@@ -107,7 +107,7 @@ func (e *endpointBase) judgeFlow(ctx context.Context, user string, localAddresse
 			if e.system {
 				return tun.FlowVerdict{Action: tun.ActionAccept}
 			}
-			return adapter.JudgeHostFlow(ctx, e.network, e.logger, network, source, destination)
+			return adapter.JudgeInboundHostFlow(ctx, e.router, adapter.InboundContext{Inbound: e.Tag(), InboundType: e.Type(), User: user}, e.network, e.logger, network, source, destination) //H
 		}
 	}
 	return adapter.JudgeFlow(e.router, adapter.InboundContext{Inbound: e.Tag(), InboundType: e.Type(), User: user}, network, source, destination, firstPacket)
@@ -141,7 +141,7 @@ func openVPNClientRemoteIsDomain(options option.OpenVPNClientEndpointOptions) bo
 func materialSource(name string, inlineValues []string, path string) (ovpn.Material, error) {
 	material := ovpn.Material{Path: path}
 	if len(inlineValues) > 0 {
-		material.Content = []byte(strings.Join(inlineValues, "\n"))
+		material.Content = hJoinInlineMaterial(inlineValues) //H
 	}
 	return material, material.Validate(name)
 }

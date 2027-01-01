@@ -18,6 +18,8 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/httpclient"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/hiddify/quicbbr"     //H
+	"github.com/sagernet/sing-box/hiddify/quicsilence" //H
 	"github.com/sagernet/sing-quic"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -48,6 +50,7 @@ type http3ClientImpl struct {
 }
 
 type http3Conn struct {
+	quic *quic.Conn //H
 	*http3.ClientConn
 	streams  int
 	rotateAt time.Time
@@ -93,6 +96,11 @@ func (c *http3ClientImpl) acquire(ctx context.Context) (*http3Conn, error) {
 	for {
 		c.access.Lock()
 		if conn := c.conn; conn != nil && conn.Context().Err() == nil {
+			if quicsilence.Leave(conn.quic) { //H
+				c.retire()        //H
+				c.access.Unlock() //H
+				continue          //H
+			} //H
 			if conn.rotateAt.IsZero() || time.Now().Before(conn.rotateAt) {
 				conn.streams++
 				c.access.Unlock()
@@ -127,6 +135,7 @@ func (c *http3ClientImpl) dialConn(ctx context.Context, offer *dialOffer) (*http
 		if err != nil {
 			rawConn.Close()
 		} else {
+			quicbbr.Use(quicConn) //H
 			context.AfterFunc(quicConn.Context(), func() {
 				rawConn.Close()
 			})
@@ -151,7 +160,7 @@ func (c *http3ClientImpl) dialConn(ctx context.Context, offer *dialOffer) (*http
 		quicConn.CloseWithError(0, "")
 		return nil, net.ErrClosed
 	}
-	c.conn = &http3Conn{ClientConn: c.transport.NewClientConn(quicConn), streams: 1}
+	c.conn = &http3Conn{ClientConn: c.transport.NewClientConn(quicConn), streams: 1, quic: quicConn} //H
 	if c.rotationInterval > 0 {
 		c.conn.rotateAt = time.Now().Add(c.rotationInterval)
 	}
@@ -253,6 +262,10 @@ func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request,
 		}
 		return nil, nil, err
 	}
+	if !extendedConnect { //H
+		ctx, cancel = hHandshakeContext(ctx) //H
+		defer cancel()                       //H
+	} //H
 	stop := context.AfterFunc(ctx, func() {
 		stream.CancelRead(0)
 		stream.CancelWrite(0)
@@ -263,7 +276,8 @@ func (c *http3ClientImpl) openStream(ctx context.Context, request *http.Request,
 		response, err = stream.ReadResponse()
 	}
 	if !stop() {
-		err = ctx.Err()
+		c.release(conn, keepSession)
+		return nil, nil, ctx.Err()
 	}
 	if err != nil {
 		stream.CancelRead(0)
@@ -338,11 +352,11 @@ func (c *http3ClientImpl) OpenTunnel(ctx context.Context, request *ClientTunnelR
 	if err != nil {
 		return nil, err
 	}
-	return &http3RequestDatagramStream{
-		stream:           stream,
-		datagramsEnabled: conn.Settings().EnableDatagrams,
-		onClose:          func() { c.release(conn, keepSession) },
-	}, nil
+	return &http3RequestDatagramStream{datagramStream{ //H
+		http3DatagramStream: stream,
+		datagramsEnabled:    conn.Settings().EnableDatagrams,
+		onClose:             func() { c.release(conn, keepSession) },
+	}, conn.quic}, nil //H
 }
 
 func (c *http3ClientImpl) CloseIdleConnections() {
@@ -408,6 +422,10 @@ func (c *http3StreamConn) CloseWrite() error {
 	return c.stream.Close()
 }
 
+func (c *http3StreamConn) NotifyClose(callback func()) {
+	context.AfterFunc(c.stream.Context(), callback)
+}
+
 func (c *http3StreamConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
@@ -445,73 +463,8 @@ func (c *http3StreamConn) NeedAdditionalReadDeadline() bool {
 	return true
 }
 
-type http3RequestDatagramStream struct {
-	stream           *http3.RequestStream
-	datagramsEnabled bool
-	onClose          func()
-	closed           atomic.Bool
-}
-
-func (s *http3RequestDatagramStream) Read(p []byte) (int, error) {
-	n, err := s.stream.Read(p)
-	return n, s.wrapError(err)
-}
-
-func (s *http3RequestDatagramStream) Write(p []byte) (int, error) {
-	n, err := s.stream.Write(p)
-	return n, s.wrapError(err)
-}
-
-func (s *http3RequestDatagramStream) wrapError(err error) error {
-	if err == nil || s.closed.Load() {
-		return err
-	}
-	var streamError *quic.StreamError
-	if errors.As(err, &streamError) && !streamError.Remote {
-		return err
-	}
-	var applicationError *quic.ApplicationError
-	if errors.As(err, &applicationError) && !applicationError.Remote {
-		return err
-	}
-	return wrapHTTP3Error(err)
-}
-
-func (s *http3RequestDatagramStream) Close() error {
-	if s.closed.Swap(true) {
-		return nil
-	}
-	s.stream.SetWriteDeadline(time.Now())
-	s.stream.CancelRead(0)
-	err := s.stream.Close()
-	s.onClose()
-	return err
-}
-
-func (s *http3RequestDatagramStream) SendDatagram(payload []byte) error {
-	if !s.datagramsEnabled {
-		return ErrDatagramUnsupported
-	}
-	err := s.stream.SendDatagram(payload)
-	if err == nil {
-		return nil
-	}
-	if tooLarge, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
-		return &DatagramTooLargeError{MaxPayloadSize: int(tooLarge.MaxDatagramPayloadSize) - VarintLen(uint64(s.stream.StreamID()/4))}
-	}
-	return s.wrapError(err)
-}
-
-func (s *http3RequestDatagramStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
-	datagram, err := s.stream.ReceiveDatagram(ctx)
-	if err != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return datagram, s.wrapError(err)
-}
-
 var (
 	_ net.Conn       = (*http3StreamConn)(nil)
 	_ N.WriteCloser  = (*http3StreamConn)(nil)
-	_ DatagramStream = (*http3RequestDatagramStream)(nil)
+	_ DatagramStream = (*datagramStream)(nil)
 )

@@ -95,6 +95,8 @@ func (s *StartedService) newInstance(ctx context.Context, instanceCtx context.Co
 		return nil, err
 	}
 	s.applyServiceOptions(&options, overrideOptions)
+	//H: no leakCheck.Configuration: reports do not carry the configuration, see libbox saveConfigSnapshot
+	ctx = service.ContextWithPtr(ctx, s.leakCheck)
 	urlTestHistoryStorage := urltest.NewHistoryStorage()
 	ctx = service.ContextWithPtr(ctx, urlTestHistoryStorage)
 	i := &Instance{
@@ -196,6 +198,7 @@ func parseConfig(ctx context.Context, configContent string) (option.Options, err
 	if err != nil {
 		return option.Options{}, E.Cause(err, "decode config")
 	}
+	options.RawMessage = nil //H: only the command line merges it; it would stay as long as the service
 	return options, nil
 }
 

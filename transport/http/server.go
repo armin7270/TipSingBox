@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	stdTLS "crypto/tls" //H
 	"io"
 	"math"
 	"net"
@@ -39,6 +40,8 @@ type Handler interface {
 
 type ServerOptions struct {
 	Authenticator *auth.Authenticator
+	HTLSUser      func(state *stdTLS.ConnectionState) (string, bool)               //H: the user a client certificate is of
+	HAuthenticate func(ctx context.Context) (context.Context, *auth.Authenticator) //H: for each request, in place of Authenticator
 	Logger        logger.ContextLogger
 	HTTP1         bool
 	HTTP2         bool
@@ -49,6 +52,8 @@ type ServerOptions struct {
 
 type Server struct {
 	authenticator *auth.Authenticator
+	hTLSUser      func(state *stdTLS.ConnectionState) (string, bool)               //H
+	hAuthenticate func(ctx context.Context) (context.Context, *auth.Authenticator) //H
 	logger        logger.ContextLogger
 	http1         bool
 	http2Server   *http2.Server
@@ -59,6 +64,8 @@ type Server struct {
 func NewServer(options ServerOptions) *Server {
 	server := &Server{
 		authenticator: options.Authenticator,
+		hAuthenticate: options.HAuthenticate, //H
+		hTLSUser:      options.HTLSUser,      //H
 		logger:        options.Logger,
 		http1:         options.HTTP1,
 		udp:           options.UDP,
@@ -73,6 +80,7 @@ func NewServer(options ServerOptions) *Server {
 			MaxUploadBufferPerConnection: int32(min(options.HTTP2Options.ConnectionReceiveWindow.Value(), math.MaxInt32)),
 			MaxUploadBufferPerStream:     int32(min(options.HTTP2Options.StreamReceiveWindow.Value(), math.MaxInt32)),
 		}
+		hServerWindows(server.http2Server) //H
 		if options.HTTP2Options.IdleTimeout > 0 {
 			server.http2Server.IdleTimeout = time.Duration(options.HTTP2Options.IdleTimeout)
 		}

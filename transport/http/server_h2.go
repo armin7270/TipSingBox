@@ -89,10 +89,23 @@ func (h *httpHandler) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 		if protocol == "" && request.ProtoMajor == 3 && !strings.HasPrefix(request.Proto, "HTTP/") {
 			protocol = request.Proto
 		}
+		if protocol == "" && request.ProtoMajor == 2 { //H
+			protocol = h.server.cloudflareProtocol(request) //H
+		} //H
 	}
 	tunnelHandler := h.server.tunnels[protocol]
 	if tunnelHandler != nil {
+		if !tunnelServesPath(tunnelHandler, request) { //H
+			h.server.logger.ErrorContext(ctx, "process connection from ", connectionSource, ": unexpected path: ", request.URL.Path) //H
+			writer.WriteHeader(http.StatusNotFound)                                                                                  //H
+			return                                                                                                                   //H
+		} //H
 		tunnelCtx, authErr := h.server.authenticate(ctx, request, "Authorization")
+		if authErr != nil && hasOwnReject(tunnelHandler) { //H
+			h.server.logger.ErrorContext(ctx, E.Cause(authErr, "process connection from ", connectionSource)) //H
+			writer.WriteHeader(http.StatusForbidden)                                                          //H
+			return                                                                                            //H
+		} //H
 		if authErr != nil {
 			h.server.logger.ErrorContext(ctx, E.Cause(authErr, "process connection from ", connectionSource))
 			writer.Header().Set("WWW-Authenticate", `Basic realm="`+realm+`", charset="UTF-8"`)
@@ -140,7 +153,7 @@ func (h *httpHandler) serveConnect(ctx context.Context, writer http.ResponseWrit
 	}
 	writer.WriteHeader(http.StatusOK)
 	writer.(http.Flusher).Flush()
-	conn := v2rayhttp.NewHTTP2Wrapper(&v2rayhttp.ServerHTTPConn{
+	conn := v2rayhttp.NewHTTP2Wrapper(request.Context(), &v2rayhttp.ServerHTTPConn{
 		HTTP2Conn:  v2rayhttp.NewHTTPConn(request.Body, writer),
 		Controller: http.NewResponseController(writer),
 	})
@@ -257,6 +270,7 @@ func newUpstreamConn(ctx context.Context, handler Handler, source M.Socksaddr, d
 		source:      source,
 		destination: destination,
 		done:        make(chan struct{}),
+		serverSide:  serverSide, //H
 	}
 	go handler.NewConnectionEx(ctx, serverSide, source, destination, N.OnceClose(func(it error) {
 		upstream.err = it

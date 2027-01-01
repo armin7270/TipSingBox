@@ -17,6 +17,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport"
+	"github.com/sagernet/sing-box/hiddify/quicbbr" //H
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	sQUIC "github.com/sagernet/sing-quic"
@@ -72,24 +73,14 @@ func NewHTTP3(ctx context.Context, logger log.ContextLogger, tag string, options
 		return nil, err
 	}
 	headers := options.Headers.Build()
-	host := headers.Get("Host")
-	if host != "" {
-		headers.Del("Host")
-	} else {
-		if tlsConfig.ServerName() != "" {
-			host = tlsConfig.ServerName()
-		} else {
-			host = options.Server
-		}
-	}
-	destinationAddress := M.ParseSocksaddrHostPort(host, options.ServerPort)
 	destinationURL := url.URL{Scheme: "https"}
-	if options.ServerPort != 0 && options.ServerPort != 443 {
-		destinationURL.Host = destinationAddress.String()
-	} else if destinationAddress.IsIPv6() {
-		destinationURL.Host = "[" + destinationAddress.AddrString() + "]"
+	if host := headers.Get("Host"); host != "" {
+		headers.Del("Host")
+		destinationURL.Host = host
+	} else if tlsConfig.ServerName() != "" {
+		destinationURL.Host = badhttp.FormatHostPort(tlsConfig.ServerName(), options.ServerPort, 443)
 	} else {
-		destinationURL.Host = destinationAddress.AddrString()
+		destinationURL.Host = badhttp.FormatHostPort(options.Server, options.ServerPort, 443)
 	}
 	path := options.Path
 	if path == "" {
@@ -134,6 +125,7 @@ func (t *HTTP3Transport) newTransport() *http3.Transport {
 				conn.Close()
 				return nil, dialErr
 			}
+			quicbbr.Use(quicConn) //H
 			// quic-go does not take ownership of the packet conn passed to
 			// DialEarly: when the connection ends it only stops reading.
 			go func() {
