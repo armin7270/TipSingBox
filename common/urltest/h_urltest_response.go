@@ -1,11 +1,29 @@
 package urltest
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
 )
+
+// StatusError is a test URL that answered with a non-2xx status through the
+// outbound: the tunnel carried the request, but the answer is an error page
+// (a CDN-fronted server rejecting the handshake answers 403, a rate-limited
+// test host 429), so it does not prove a working proxy. Monitoring tries the
+// next test URL on it before calling the outbound dead.
+type StatusError struct{ Code int }
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("urltest: unexpected HTTP status %d", e.Code)
+}
+
+// IsStatusError reports whether err is a StatusError.
+func IsStatusError(err error) bool {
+	var statusErr *StatusError
+	return errors.As(err, &statusErr)
+}
 
 // hWarmUpDrainLimit bounds how much of the Unified Delay warm-up body is read.
 // generate_204 has no body; a custom URL that returns a large page must not be
@@ -17,7 +35,7 @@ const hWarmUpDrainLimit = 64 << 10
 func hCheckStatus(resp *http.Response) error {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		resp.Body.Close()
-		return fmt.Errorf("urltest: unexpected HTTP status %d", resp.StatusCode)
+		return &StatusError{Code: resp.StatusCode}
 	}
 	return nil
 }

@@ -779,17 +779,8 @@ func (m *OutboundMonitoring) tester(parent context.Context, tag string, interim 
 		return m.connectionTest(parent, tag, out.outbound, testURL, factor*m.urlTestTimeout) //H
 	} //H
 
-	var ( //H
-		delay uint16
-		err   error
-	)
-	if staged { //H
-		delay, err = m.stagedURLTest(parent, testURL, out.outbound, interim, worked)
-	} else {
-		ctx, cancel := context.WithTimeout(parent, factor*m.urlTestTimeout) //H
-		defer cancel()
-		delay, err = urltest.URLTest(ctx, testURL, out.outbound)
-	}
+	//H: an error status from one test URL tries the next ones, see h_url_fallback.go
+	delay, err := m.testWithURLFallback(parent, out.outbound, staged, worked, interim, factor)
 
 	his := adapter.URLTestHistory{
 		Time:  time.Now(),
