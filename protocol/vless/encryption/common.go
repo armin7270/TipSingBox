@@ -118,7 +118,7 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 		if c.Client != nil && errors.Is(err, ErrInvalidHeader) { // client's 0-RTT
 			c.Client.RWLock.Lock()
 			if bytes.HasPrefix(c.UnitedKey, c.Client.PfsKey) {
-				c.Client.Expire = time.Now() // expired
+				c.Client.Expire = time.Now().Round(0) // expired
 			}
 			c.Client.RWLock.Unlock()
 			return 0, E.New("new handshake needed")
@@ -262,6 +262,9 @@ func ParsePadding(padding string, paddingLens, paddingGaps *[][3]int) (err error
 		}
 		if i%2 == 0 {
 			*paddingLens = append(*paddingLens, y)
+			if max(y[1], y[2]) > 18+65535-maxLen { // compared before it is added: the sum of huge lengths overflowed and passed //H
+				return E.New("total padding length must not be larger than 65553") //H
+			} //H
 			maxLen += max(y[1], y[2])
 		} else {
 			*paddingGaps = append(*paddingGaps, y)

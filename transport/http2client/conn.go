@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	mux "github.com/sagernet/sing-mux" //H
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -31,6 +32,7 @@ type StreamConn struct {
 	responded     bool
 	err           error
 	closed        bool
+	onClose       []func()
 
 	readAccess    sync.Mutex
 	readable      chan struct{}
@@ -46,6 +48,9 @@ type StreamConn struct {
 	sendWindow    int64
 	writeEnd      bool
 	writeDeadline pipe.Deadline
+
+	silence *mux.HSilenceStream //H: see h_silence.go
+	tunnel  bool                //H: see h_tunnel_ping.go
 }
 
 func (s *StreamConn) WaitResponse(ctx context.Context) error {
@@ -75,6 +80,24 @@ func (s *StreamConn) finishResponse() {
 	close(s.response)
 }
 
+func (s *StreamConn) NotifyClose(callback func()) {
+	s.conn.access.Lock()
+	if s.err != nil || s.writeEnd && s.readEnd {
+		s.conn.access.Unlock()
+		callback()
+		return
+	}
+	s.onClose = append(s.onClose, callback)
+	s.conn.access.Unlock()
+}
+
+func (s *StreamConn) notifyClosed() {
+	for _, callback := range s.onClose {
+		go callback()
+	}
+	s.onClose = nil
+}
+
 func (s *StreamConn) fail(err error) {
 	if s.err != nil {
 		return
@@ -85,6 +108,7 @@ func (s *StreamConn) fail(err error) {
 	}
 	s.finishWrite(err)
 	close(s.readable)
+	s.notifyClosed()
 }
 
 func (s *StreamConn) reset(err error, code http2.ErrCode) {
@@ -171,6 +195,10 @@ func (s *StreamConn) Write(p []byte) (int, error) {
 		return 0, os.ErrDeadlineExceeded
 	default:
 	}
+	s.silence.Asked() //H
+	if s.tunnel {     //H
+		cc.hTunnelSent() //H
+	} //H
 	s.pending = p
 	s.scheduleWrite()
 	cc.access.Unlock()
@@ -200,6 +228,9 @@ func (s *StreamConn) CloseWrite() error {
 	}
 	s.writeEnd = true
 	cc.queueControl(func(w *frameWriter) error { return w.WriteData(s.id, true, nil) })
+	if s.readEnd {
+		s.notifyClosed()
+	}
 	return nil
 }
 
@@ -211,6 +242,7 @@ func (s *StreamConn) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.silence.Close() //H
 	s.reset(net.ErrClosed, http2.ErrCodeCancel)
 	delete(cc.streams, s.id)
 	s.refund(buf.LenMulti(s.queue))

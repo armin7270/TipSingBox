@@ -15,6 +15,8 @@ import (
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/cloudflare"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/hiddify/edgescan"
+	"github.com/sagernet/sing-box/hiddify/portroam" //H
 	"github.com/sagernet/sing-box/hiddify/warpscan"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -32,7 +34,9 @@ type WARPEndpoint struct {
 	endpoint.Adapter
 	endpoint     adapter.Outbound // H: the inner WireGuard or AWG endpoint, or the MASQUE outbound
 	startHandler func()
-	scope        *adapter.Scope // H: the inner endpoint is started as a child of it, so it closes with WARP
+	testNow      func()                // H: asks monitoring for a test (h_test_connected.go)
+	testAgain    func(since time.Time) // H: the same once it connected again, for what failed since
+	scope        *adapter.Scope        // H: the inner endpoint is started as a child of it, so it closes with WARP
 
 	mtx sync.Mutex
 
@@ -61,22 +65,31 @@ type WARPEndpoint struct {
 
 	ratedNetwork atomic.Pointer[warpscan.NetworkInfo] // H: the network the tunnels are rated on, see h_tunnel_rating.go
 
+	coloOnce sync.Once            // H: see colos in h_colo.go
+	coloKept *edgescan.ColoFilter // H
+
 	waitingDetour atomic.Pointer[string] // H: the detour a start waits for, see h_detour_wait.go
 
-	mode          string        // H: the tunnel, see h_mode.go
-	active        atomic.Value  // H: in auto mode, the tunnel chosen
-	selecting     atomic.Bool   // H: auto mode races the tunnels
-	raceNext      atomic.Bool   // H: auto mode races at the next start, without the last tunnel (see h_last_way.go)
-	profiles      *warpProfiles // H: the devices, see h_profiles.go
-	profile       *warpProfile  // H: the device in use, guarded by mtx
-	recreated     sync.Map      // H: kinds registered anew for profile.recreate
-	sessionAccess sync.Mutex    // H
-	current       *warpSession  // H: the current start
-	candidate     bool          // H: a new tunnel next to the one in use, see h_switch.go
-	discarded     atomic.Bool   // H: the candidate is not used
-	linkRefused   atomic.Bool   // H: Cloudflare refused masque.device, see h_link_device.go
-	starting      atomic.Bool   // H: a start is on its way to the tunnel, see Status
-	registerWith  hRegister     // H: tests: instead of the WARP API
+	mode          string                          // H: the tunnel, see h_mode.go
+	active        atomic.Value                    // H: in auto mode, the tunnel chosen
+	selecting     atomic.Bool                     // H: auto mode races the tunnels
+	raceNext      atomic.Bool                     // H: auto mode races at the next start, without the last tunnel (see h_last_way.go)
+	profiles      *warpProfiles                   // H: the devices, see h_profiles.go
+	profile       *warpProfile                    // H: the device in use, guarded by mtx
+	recreated     sync.Map                        // H: kinds registered anew for profile.recreate
+	sessionAccess sync.Mutex                      // H
+	current       *warpSession                    // H: the current start
+	candidate     bool                            // H: a new tunnel next to the one in use, see h_switch.go
+	discarded     atomic.Bool                     // H: the candidate is not used
+	linkRefused   atomic.Bool                     // H: Cloudflare refused masque.device, see h_link_device.go
+	starting      atomic.Bool                     // H: a start is on its way to the tunnel, see Status
+	unconfirmed   atomic.Bool                     // H: no data came through the tunnel yet, see h_data_check.go
+	fruitless     atomic.Int32                    // H: how often auto mode started over in a row
+	raceWake      chan struct{}                   // H: ends waitRaceAgain, see wakeRace
+	cutUnnamed    atomic.Bool                     // H: the line was seen to cut before the network had its name
+	withoutData   withoutData                     // H: see h_data_check.go
+	roamer        atomic.Pointer[portroam.Roamer] // H: of the inner endpoint, nil when it stays on one port, see h_roam.go
+	registerWith  hRegister                       // H: tests: instead of the WARP API
 
 	peerPlan  *peerPlan                                         // H: how the profile's peer is reached, see h_peer_plan.go; guarded by mtx
 	nat64Last atomic.Pointer[netip.Prefix]                      // H: the NAT64 the last tunnel connected through, see h_nat64.go
@@ -88,8 +101,8 @@ type WARPEndpoint struct {
 
 func NewWARPEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WARPEndpointOptions) (adapter.Endpoint, error) {
 	var dependencies []string
-	if options.Detour != "" {
-		dependencies = append(dependencies, options.Detour)
+	if options.Detour.Tag != "" {
+		dependencies = append(dependencies, options.Detour.Tag)
 	}
 	if options.Profile.Detour != "" {
 		dependencies = append(dependencies, options.Profile.Detour)
@@ -129,12 +142,15 @@ func NewWARPEndpoint(ctx context.Context, router adapter.Router, logger log.Cont
 		options:  options,                                //H
 		done:     make(chan struct{}),                    //H
 		mode:     mode,                                   //H
+		raceWake: make(chan struct{}, 1),                 //H
 		profiles: newWARPProfiles(ctx, logger, uniqueId), //H: read at start, once the cache file is open
 	}
 	// Do not hold mtx across registration/scan/handshake: Final/dns may dial this
 	// endpoint while it starts (extra security), and a held lock deadlocks or stalls
 	// urltest. IsReady/Dial see nil until connect installs the inner endpoint.
-	warpEndpoint.startHandler = warpEndpoint.start //H: see h_mode.go
+	warpEndpoint.startHandler = warpEndpoint.start        //H: see h_mode.go
+	warpEndpoint.testNow = warpEndpoint.askForTest        //H: see h_test_connected.go
+	warpEndpoint.testAgain = warpEndpoint.askForTestAgain //H
 	return warpEndpoint, nil
 }
 
@@ -154,7 +170,7 @@ func GetWarpProfile(ctx context.Context, self string, profile *option.WARPProfil
 }
 
 func GetWarpProfileDialer(ctx context.Context, dialer N.Dialer, profile *option.WARPProfile) (*cloudflare.CloudflareProfile, error) {
-	api := cloudflare.NewCloudflareApiDetour(dialer)
+	api := cloudflare.NewCloudflareApiDetour(ctx, dialer)
 	if profile.AuthToken != "" && profile.ID != "" {
 		return api.GetProfileWithKey(ctx, profile.AuthToken, profile.ID, profile.PrivateKey) //H: GetProfile has no private key, so the endpoint could not start
 
@@ -222,7 +238,10 @@ func (w *WARPEndpoint) status() adapter.Status { //H
 		if inner == nil {
 			return adapter.StatusConnecting
 		}
-		return inner.Status()
+		if status := inner.Status(); status != adapter.StatusReady || !w.unconfirmed.Load() {
+			return status
+		}
+		return adapter.StatusConnecting
 	}
 	if w.scanStatus.IsScanning() {
 		return adapter.StatusSearching
@@ -230,7 +249,7 @@ func (w *WARPEndpoint) status() adapter.Status { //H
 	if inner == nil {
 		return adapter.StatusConnecting
 	}
-	return w.tracker.Status(handshakeFresh(inner))
+	return w.tracker.Status(handshakeFresh(inner) && !w.unconfirmed.Load())
 }
 
 // fail logs err, after which the endpoint shows as failed: it cannot work as configured. //H
@@ -257,6 +276,7 @@ func (w *WARPEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	}
 	w.starting.Store(true) //H: searching from now on, not once the goroutine runs
 	go w.startHandler()
+	go w.testWhenConnected() //H
 	return nil
 }
 

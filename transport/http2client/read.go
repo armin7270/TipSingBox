@@ -17,7 +17,7 @@ func (cc *clientConn) readLoop() {
 	reader := http2.NewFramer(nil, std_bufio.NewReader(cc.conn))
 	reader.SetReuseFrames()
 	reader.SetMaxReadFrameSize(frameSize)
-	reader.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
+	reader.ReadMetaHeaders = hpack.NewDecoder(cc.config.hHeaderTable(), nil) //H
 	reader.MaxHeaderListSize = maxHeaderBytes
 	frame, err := reader.ReadFrame()
 	if err != nil {
@@ -60,6 +60,8 @@ func (cc *clientConn) receive(frame http2.Frame) error {
 	if cc.err != nil {
 		return cc.err
 	}
+	cc.silence.Heard() //H
+	cc.hTunnelHeard()  //H
 	if cc.pingTimer != nil && !cc.pingPending {
 		cc.pingTimer.Reset(cc.config.SendPingTimeout)
 	}
@@ -152,9 +154,10 @@ func (cc *clientConn) receiveData(stream *StreamConn, frame *http2.DataFrame) er
 			data := frame.Data()
 			stream.enqueue(data, frame.StreamEnded())
 			stream.refund(size - len(data))
-			return nil
 		}
 	}
+	//H: the window all streams share is given back as data comes in, read or not. It was given back
+	//H: with what was read, so four streams nobody read (4 MB each) stopped all others for good.
 	cc.updateWindow(0, cc.receiveWindow.refund(size))
 	return nil
 }
@@ -193,6 +196,9 @@ func (cc *clientConn) applySetting(setting http2.Setting) error {
 
 func (s *StreamConn) enqueue(data []byte, endStream bool) {
 	s.readEnd = endStream
+	if endStream && s.writeEnd {
+		s.notifyClosed()
+	}
 	if len(data) > 0 && len(s.queue) > 0 {
 		last := s.queue[len(s.queue)-1]
 		n, _ := last.Write(data)
@@ -214,7 +220,6 @@ func (s *StreamConn) refund(size int) {
 	if size == 0 || cc.err != nil {
 		return
 	}
-	cc.updateWindow(0, cc.receiveWindow.refund(size))
 	if !s.readEnd && s.err == nil {
 		cc.updateWindow(s.id, s.receiveWindow.refund(size))
 	}
@@ -223,6 +228,7 @@ func (s *StreamConn) refund(size int) {
 type receiveWindow struct {
 	available int
 	pending   int
+	hold      int //H: when set, what is read is given back only once it is more than this
 }
 
 func (w *receiveWindow) consume(size int) bool {
@@ -235,6 +241,9 @@ func (w *receiveWindow) consume(size int) bool {
 
 func (w *receiveWindow) refund(size int) uint32 {
 	w.pending += size
+	if w.hold != 0 && w.pending <= w.hold { //H
+		return 0 //H
+	} //H
 	if w.pending < frameSize && w.pending <= w.available {
 		return 0
 	}

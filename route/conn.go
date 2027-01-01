@@ -44,6 +44,8 @@ type ConnectionManager struct {
 	ctx            context.Context      //H: for the IPv6 capability, see h_ipv6_fallback.go
 	hIPv6Fallback  bool                 //H: route option ipv6_fallback, set by the router
 	hDial          adapter.DialObserver //H: see h_dial_observer.go
+	hStallWatch    atomic.Bool          //H: see h_stalled.go
+	hStallWriters  sync.Map             //H: *hStallWriter
 }
 
 func NewConnectionManager(ctx context.Context, logger logger.ContextLogger) *ConnectionManager {
@@ -195,21 +197,23 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		remoteConn = spoofConn
 	}
 	remoteConn, answer := m.hWatchAnswer(this, &metadata, remoteConn) //H: the failure check hears whether the destination answered
-	var done atomic.Bool
-	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose); closed {
+	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, onClose); closed {
 		return
 	}
 	waitPayload := !sniff.Skip(&metadata) && !E.IsTimeout(metadata.SniffError)
-	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &done, onClose)
+	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, onClose)
 	if closed {
 		return
 	}
+	relay := m.hNewRelay(conn, remoteConn, onClose) //H: a half-closed connection has an idle limit, see h_half_close.go
+	remoteConn = relay.remote                       //H
 	if sourceEOF {
-		go m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &done, onClose)
+		answer.uploadEnded(nil) //H
+		go m.finishConnectionCopy(ctx, nil, false, relay)
 	} else {
-		go m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose)
+		go m.hUploadCopy(ctx, conn, remoteConn, answer, relay) //H
 	}
-	go m.hDownloadCopy(ctx, remoteConn, conn, answer, &done, onClose) //H
+	go m.hDownloadCopy(ctx, remoteConn, conn, answer, relay) //H
 }
 
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -353,32 +357,16 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err e
 	}
 }
 
-func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
-	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
-	m.finishConnectionCopy(ctx, source, destination, err, direction, done, onClose)
+func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, relay *hRelay) { //H
+	_, err := bufio.Copy(destination, source)
+	m.finishConnectionCopy(ctx, err, direction, relay)
 }
 
-func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
-	if err != nil {
-		common.Close(source, destination)
-	} else {
-		destinationWriter, _ := N.UnwrapCountWriter(destination, nil)
-		duplexDst, isDuplex := N.UnwrapWriter(destinationWriter).(N.WriteCloser)
-		if isDuplex {
-			err = duplexDst.CloseWrite()
-			if err != nil {
-				common.Close(source, destination)
-			}
-		} else {
-			destination.Close()
-		}
-	}
-	if done.Swap(true) {
-		if onClose != nil {
-			onClose(err)
-		}
-		common.Close(source, destination)
-	}
+func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, err error, direction bool, relay *hRelay) { //H
+	err = relay.Finish(direction, err)
+	if err == nil { //H
+		relay.arm(ctx, direction) //H
+	} //H
 	if !direction {
 		if err == nil {
 			m.logger.DebugContext(ctx, "connection upload finished")
@@ -398,7 +386,7 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
 	}
 }
 
-func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) (bool, bool) {
+func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, onClose N.CloseHandlerFunc) (bool, bool) {
 	if !N.NeedHandshakeForWrite(destination) {
 		return false, false
 	}
@@ -453,12 +441,10 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 			return false, sourceEOF
 		}
 	}
-	if !done.Swap(true) {
-		if onClose != nil {
-			onClose(err)
-		}
-	}
 	common.Close(source, destination)
+	if onClose != nil {
+		onClose(err)
+	}
 	if !direction {
 		m.logger.ErrorContext(ctx, "connection upload handshake: ", err)
 	} else {
@@ -536,6 +522,7 @@ type trackedConn struct {
 	manager *ConnectionManager
 	element *list.Element[io.Closer]
 	hPace   //H: see h_read_pace.go
+	onClose []func()
 }
 
 func (c *trackedConn) SyscallConn() (syscall.RawConn, error) {
@@ -554,8 +541,16 @@ func (c *trackedConn) Detach() {
 
 func (c *trackedConn) Close() error {
 	c.manager.access.Lock()
-	c.manager.connections.Remove(c.element)
+	if c.element != nil {
+		c.manager.connections.Remove(c.element)
+		c.element = nil
+	}
+	handlers := c.onClose
+	c.onClose = nil
 	c.manager.access.Unlock()
+	for _, handler := range handlers {
+		handler()
+	}
 	if c.socketOwner.close() {
 		return nil
 	}

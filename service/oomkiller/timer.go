@@ -1,6 +1,7 @@
 package oomkiller
 
 import (
+	"cmp" //H
 	"context"
 	"runtime"
 	runtimeDebug "runtime/debug"
@@ -58,6 +59,7 @@ type timerConfig struct {
 	maxInterval     time.Duration
 	policyMode      policyMode
 	killerDisabled  bool
+	stalledTimeout  time.Duration //H
 }
 
 func buildTimerConfig(options option.OOMKillerServiceOptions, memoryLimit uint64, policyMode policyMode, killerDisabled bool) (timerConfig, error) {
@@ -100,6 +102,7 @@ func buildTimerConfig(options option.OOMKillerServiceOptions, memoryLimit uint64
 		maxInterval:     maxInterval,
 		policyMode:      policyMode,
 		killerDisabled:  killerDisabled,
+		stalledTimeout:  cmp.Or(time.Duration(options.StalledTimeout.Build()), defaultStalledTimeout), //H
 	}, nil
 }
 
@@ -123,6 +126,10 @@ type adaptiveTimer struct {
 	recorder        *Recorder
 	pressure        *atomic.Uint32
 	limitThresholds pressureThresholds
+	stalled         stalledConnections //H: nil unless they may be closed
+	goLimit         goLimit            //H
+	warnings        systemWarnings     //H
+	hRest                              //H
 
 	access          sync.Mutex
 	timer           *time.Timer
@@ -147,6 +154,7 @@ func newAdaptiveTimer(logger log.ContextLogger, network adapter.NetworkManager, 
 	if config.policyMode == policyModeMemoryLimit || config.policyMode == policyModeNetworkExtension {
 		t.limitThresholds = computeLimitThresholds(config.memoryLimit, config.safetyMargin)
 	}
+	t.hWatchStalled() //H
 	return t
 }
 
@@ -156,6 +164,7 @@ func (t *adaptiveTimer) start(carriedState *timerState) {
 	if t.timer != nil {
 		return
 	}
+	t.goLimit.start(t.memoryLimit) //H
 	if carriedState != nil {
 		t.timerState = *carriedState
 		t.timer = time.AfterFunc(t.minInterval, t.poll)
@@ -179,6 +188,7 @@ func (t *adaptiveTimer) stop() timerState {
 	if t.timer != nil {
 		t.timer.Stop()
 		t.timer = nil
+		t.goLimit.stop() //H
 	}
 	return t.timerState
 }
@@ -187,6 +197,7 @@ func (t *adaptiveTimer) poll() {
 	var triggered bool
 	var rateTriggered bool
 	sample := readMemorySample(t.policyMode)
+	goMemory, needed := t.hSeen(sample) //H
 
 	t.access.Lock()
 	if t.timer == nil {
@@ -199,7 +210,7 @@ func (t *adaptiveTimer) poll() {
 		t.pendingPressureBaseline = false
 	}
 	previousState := t.state
-	t.state = t.nextState(sample)
+	t.state = t.hState(t.nextState(sample), sample, needed) //H
 	if t.hasReset {
 		t.bestSinceReset.usage = min(t.bestSinceReset.usage, sample.usage)
 		t.bestSinceReset.available = max(t.bestSinceReset.available, sample.available)
@@ -210,7 +221,7 @@ func (t *adaptiveTimer) poll() {
 			t.pressureBaselineTime = time.Time{}
 		}
 	}
-	interval := t.intervalForState()
+	interval := t.hRested(t.intervalForState(), sample.usage, needed) //H
 	t.timer.Reset(interval)
 	triggered = t.state == pressureStateTriggered && t.resetDue(sample)
 	if !triggered && !t.pressureBaselineTime.IsZero() && t.memoryLimit > 0 &&
@@ -235,7 +246,8 @@ func (t *adaptiveTimer) poll() {
 	}
 	state := t.state
 	t.access.Unlock()
-	t.pressure.Store(uint32(state.memoryPressure()))
+	t.hTellPressure(state, needed)     //H
+	t.hUpdateGoLimit(sample, goMemory) //H
 	var connections int
 	if t.connections != nil {
 		connections = t.connections.Count()
@@ -250,6 +262,9 @@ func (t *adaptiveTimer) poll() {
 		t.releaseIdleMemory(sample, connections)
 		return
 	}
+	if t.hCollect(sample, rateTriggered) || t.hCloseStalled(sample) { //H
+		return //H
+	} //H
 	var reason string
 	if rateTriggered {
 		reason = resetReasonRate
@@ -301,7 +316,7 @@ func (t *adaptiveTimer) releaseIdleMemory(sample memorySample, connections int) 
 	t.lastGoroutines = goroutines
 	t.lastConnections = connections
 	t.lastGCCycles = gcCycles
-	if t.belowResume(sample) || now.Sub(t.lastRelease) < defaultReleaseInterval || (!shrank && !idleGC) {
+	if t.belowResume(sample) || now.Sub(t.lastRelease) < hReleaseInterval(shrank) || (!shrank && !idleGC) { //H
 		t.access.Unlock()
 		return
 	}
@@ -357,7 +372,7 @@ func (t *adaptiveTimer) releaseMemory() {
 	if t.cacheFile != nil {
 		t.cacheFile.Flush()
 	}
-	t.pressure.Store(uint32(tun.MemoryPressureCritical))
+	t.hSetPressure(pressureStateTriggered) //H
 	badCleanup()
 	runtimeDebug.FreeOSMemory()
 	t.access.Lock()

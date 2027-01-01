@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip" //H
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	connectip "github.com/Diniboy1123/connect-ip-go"
+	"github.com/sagernet/sing-box/transport/masque/connectip"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -33,6 +34,7 @@ type Tunnel struct {
 	mtx     sync.Mutex
 	conn    *connection     // the connection in use
 	attempt *connectAttempt // the connect under way
+	stalled *connection     // the last one, when it stalled: the next connect leaves its endpoint (h_stall.go)
 
 	// h_connect.go
 	endpointAccess sync.Mutex
@@ -40,6 +42,8 @@ type Tunnel struct {
 	autoAccess     sync.Mutex
 	http2Until     time.Time
 	http2Step      int
+	flowsCut       atomic.Bool // H: a connection was cut off on this network; see h_flow_search.go
+	onFlowsCut     func(cut bool)
 	connected      atomic.Bool // H: a connection to the server is up; read without the lock
 
 	lastError atomic.Pointer[error] // H: why the last connect failed, nil once one worked; see LastError
@@ -65,12 +69,16 @@ func NewTunnel(ctx context.Context, logger logger.ContextLogger, options TunnelO
 		MTU:        options.MTU, //H
 		Address:    options.Address,
 	}
+	var tunnel *Tunnel                                      //H
+	deviceOptions.TCPCongestion = func(netip.Addr) string { //H
+		return tunnel.tcpCongestion() //H
+	} //H
 	tunDevice, err := NewDevice(deviceOptions)
 	if err != nil {
 		return nil, E.Cause(err, "create MASQUE device")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &Tunnel{
+	tunnel = &Tunnel{ //H
 		ctx:          ctx,
 		cancel:       cancel,
 		logger:       logger,
@@ -78,7 +86,8 @@ func NewTunnel(ctx context.Context, logger logger.ContextLogger, options TunnelO
 		tunDevice:    tunDevice,
 		tunnelDevice: NewNetstackAdapter(tunDevice),
 		failures:     make(map[bool]int),
-	}, nil
+	}
+	return tunnel, nil //H
 }
 
 func (e *Tunnel) Start(resolve bool) error {
@@ -116,9 +125,9 @@ func (e *Tunnel) Close() error {
 
 func (e *Tunnel) maintainTunnel() {
 	go func() {
-		buf := make([]byte, e.options.MTU) //H: a packet as large as the MTU, not cut at 1280
+		buf := make([]byte, 1+e.options.MTU) //H: a packet as large as the MTU, not cut at 1280, and the context ID before it
 		for e.ctx.Err() == nil {
-			n, err := e.tunnelDevice.ReadPacket(buf)
+			n, err := e.tunnelDevice.ReadPacket(buf[1:]) //H
 			if err != nil {
 				if e.ctx.Err() != nil {
 					// closed: the device read fails at once, so going on would spin
@@ -131,18 +140,17 @@ func (e *Tunnel) maintainTunnel() {
 			if err != nil {
 				return
 			}
-			icmp, err := conn.ipConn.WritePacket(buf[:n])
+			conn.sent()                                           //H
+			conn.path.fit(buf[1 : 1+n])                           //H
+			icmp, err := conn.ipConn.WritePacketBuffer(buf, 1, n) //H: sent from buf
 			if err != nil {
-				if errors.As(err, new(*connectip.CloseError)) {
-					if ok := e.drop(conn); ok {
-						e.logger.ErrorContext(e.ctx, fmt.Errorf("connection closed while writing to IP connection: %w", err))
-					}
-					continue
-				}
-				e.logger.ErrorContext(e.ctx, fmt.Errorf("Error writing to IP connection: %v, continuing...", err))
+				if ok := e.drop(conn); ok { //H: any error, see h_connection.go
+					e.logger.ErrorContext(e.ctx, fmt.Errorf("connection closed while writing to IP connection: %w", err)) //H
+				} //H
 				continue
 			}
 			if len(icmp) > 0 {
+				lowerTooLarge(icmp) //H: it named the size that did not fit
 				if err := e.tunnelDevice.WritePacket(icmp); err != nil {
 					if errors.As(err, new(*connectip.CloseError)) {
 						e.logger.ErrorContext(e.ctx, fmt.Errorf("connection closed while writing ICMP to TUN device: %v", err))
@@ -154,24 +162,22 @@ func (e *Tunnel) maintainTunnel() {
 		}
 	}()
 	go func() {
-		buf := make([]byte, e.options.MTU) //H: a packet as large as the MTU, not cut at 1280
 		for e.ctx.Err() == nil {
 			conn, err := e.connection()
 			if err != nil {
 				return
 			}
-			n, err := conn.ipConn.ReadPacket(buf, true)
+			packet, err := conn.ipConn.ReadPacketZeroCopy() //H: valid until the next read; the device copies it
 			if err != nil {
-				if conn.http2 || errors.As(err, new(*connectip.CloseError)) {
-					if ok := e.drop(conn); ok {
-						e.logger.ErrorContext(e.ctx, fmt.Errorf("connection closed while reading from IP connection: %v", err))
-					}
-					continue
-				}
-				e.logger.ErrorContext(e.ctx, fmt.Errorf("Error reading from IP connection: %v, continuine...", err))
+				if ok := e.drop(conn); ok { //H: any error, see h_connection.go
+					e.logger.ErrorContext(e.ctx, fmt.Errorf("connection closed while reading from IP connection: %v", err)) //H
+				} //H
 				continue
 			}
-			if err := e.tunnelDevice.WritePacket(buf[:n]); err != nil {
+			if conn.received(packet) { //H: the answer to a query of the stall watch
+				continue //H
+			} //H
+			if err := e.tunnelDevice.WritePacket(packet); err != nil {
 				continue
 			}
 		}

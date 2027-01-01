@@ -56,6 +56,7 @@ type RoundTripInfo struct {
 	rto              uint32
 	minRtt           uint32
 	updatedTimestamp uint32
+	lowest           uint32 //H: see hLowest
 }
 
 func (info *RoundTripInfo) UpdatePeerRTO(rto uint32, current uint32) {
@@ -76,6 +77,7 @@ func (info *RoundTripInfo) Update(rtt uint32, current uint32) {
 	}
 	info.Lock()
 	defer info.Unlock()
+	info.hSample(rtt) //H
 
 	// https://tools.ietf.org/html/rfc6298
 	if info.srtt == 0 {
@@ -126,6 +128,7 @@ type Updater struct {
 	shouldTerminate func() bool
 	updateFunc      func()
 	notifier        *semaphore.Instance
+	changed         chan struct{} //H: the interval was set, which counts from now on
 }
 
 func NewUpdater(interval uint32, shouldContinue func() bool, shouldTerminate func() bool, updateFunc func()) *Updater {
@@ -135,6 +138,7 @@ func NewUpdater(interval uint32, shouldContinue func() bool, shouldTerminate fun
 		shouldTerminate: shouldTerminate,
 		updateFunc:      updateFunc,
 		notifier:        semaphore.New(1),
+		changed:         make(chan struct{}, 1), //H
 	}
 	return u
 }
@@ -156,7 +160,11 @@ func (u *Updater) run() {
 	ticker := time.NewTicker(u.Interval())
 	for u.shouldContinue() {
 		u.updateFunc()
-		<-ticker.C
+		select { //H
+		case <-ticker.C: //H
+		case <-u.changed: //H
+			ticker.Reset(u.Interval()) //H
+		} //H
 	}
 	ticker.Stop()
 }
@@ -167,6 +175,10 @@ func (u *Updater) Interval() time.Duration {
 
 func (u *Updater) SetInterval(d time.Duration) {
 	atomic.StoreInt64(&u.interval, int64(d))
+	select { //H
+	case u.changed <- struct{}{}: //H
+	default: //H
+	} //H
 }
 
 type ConnMetadata struct {
@@ -234,7 +246,8 @@ func NewConnection(meta ConnMetadata, writer io.Writer, closer io.Closer, config
 	conn.dataUpdater = NewUpdater(
 		config.Tti,
 		func() bool {
-			return !isTerminating() && (conn.sendingWorker.UpdateNecessary() || conn.receivingWorker.UpdateNecessary())
+			//H: a closed connection goes on until the update that finds all of it sent, which says goodbye
+			return !isTerminating() && (conn.State() == StateReadyToClose || conn.sendingWorker.UpdateNecessary() || conn.receivingWorker.UpdateNecessary())
 		},
 		isTerminating,
 		conn.updateTask,
@@ -264,13 +277,14 @@ func (c *Connection) ReadMultiBuffer() (buf.MultiBuffer, error) {
 		if c.State().Is(StateReadyToClose, StateTerminating, StateTerminated) {
 			return nil, io.EOF
 		}
+		ended := c.State() == StatePeerTerminating //H: as in Read
 		mb := c.receivingWorker.ReadMultiBuffer()
 		if !mb.IsEmpty() {
 			c.dataUpdater.WakeUp()
 			return mb, nil
 		}
 
-		if c.State() == StatePeerTerminating {
+		if ended { //H
 			return nil, io.EOF
 		}
 
@@ -322,11 +336,15 @@ func (c *Connection) Read(b []byte) (int, error) {
 		if c.State().Is(StateReadyToClose, StateTerminating, StateTerminated) {
 			return 0, io.EOF
 		}
+		ended := c.State() == StatePeerTerminating //H: asked first, as what the peer sent came before that
 		nBytes := c.receivingWorker.Read(b)
 		if nBytes > 0 {
 			c.dataUpdater.WakeUp()
 			return nBytes, nil
 		}
+		if ended { //H: as ReadMultiBuffer; the end was seen when the peer's goodbye timed out, 10 seconds later
+			return 0, io.EOF //H
+		} //H
 
 		if err := c.waitForDataInput(); err != nil {
 			return 0, err
@@ -394,7 +412,7 @@ func (c *Connection) writeMultiBufferInternal(reader io.Reader) error {
 	}()
 
 	var b *buf.Buffer
-	defer b.Release()
+	defer func() { b.Release() }() //H: the b of the end, not of now, which is nil
 
 	for {
 		for {
@@ -403,7 +421,7 @@ func (c *Connection) writeMultiBufferInternal(reader io.Reader) error {
 			}
 
 			if b == nil {
-				b = buf.New()
+				b = newPayload(int(c.mss)) //H
 				_, err := b.ReadFrom(io.LimitReader(reader, int64(c.mss)))
 				if err != nil {
 					return nil
@@ -437,6 +455,7 @@ func (c *Connection) SetState(state State) {
 	switch state {
 	case StateReadyToClose:
 		c.receivingWorker.CloseRead()
+		c.pingUpdater.SetInterval(time.Second) //H: and look now: with nothing left to send, the goodbye waited for the next ping
 	case StatePeerClosed:
 		c.sendingWorker.CloseWrite()
 	case StateTerminating:

@@ -3,7 +3,9 @@ package warp
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -73,24 +75,31 @@ type warpPool struct {
 	loaded    bool
 	migrated  map[string]bool // endpoints whose devices of before were taken in
 	profiles  []*warpProfile
-	leases    map[*warpProfile]string // the endpoint that has the device now
+	leases    map[*warpProfile][]*warpProfiles // who has the device now, see leasable
 }
 
 var (
 	poolsAccess sync.Mutex
-	pools       = make(map[adapter.CacheFile]*warpPool) // nil: no cache file, the pool lives in memory
+	memoryPool  = newWARPPool(nil) // of every box without a cache file
 )
 
-func poolFor(cacheFile adapter.CacheFile) *warpPool {
-	if cacheFile != nil && !cacheFile.StoreWARPConfig() {
-		cacheFile = nil
-	}
+func newWARPPool(cacheFile adapter.CacheFile) *warpPool {
+	return &warpPool{cacheFile: cacheFile, migrated: make(map[string]bool), leases: make(map[*warpProfile][]*warpProfiles)}
+}
+
+// poolFor is the pool of the cache file of ctx. It is kept next to that in the box's own services,
+// so it goes with the box: in a map of the process, each stopped box with WARP stayed in memory.
+func poolFor(ctx context.Context) *warpPool {
+	cacheFile := service.FromContext[adapter.CacheFile](ctx)
 	poolsAccess.Lock()
 	defer poolsAccess.Unlock()
-	pool := pools[cacheFile]
-	if pool == nil {
-		pool = &warpPool{cacheFile: cacheFile, migrated: make(map[string]bool), leases: make(map[*warpProfile]string)}
-		pools[cacheFile] = pool
+	if cacheFile == nil || !cacheFile.StoreWARPConfig() {
+		return memoryPool
+	}
+	pool := service.FromContext[*warpPool](ctx)
+	if pool == nil || pool.cacheFile != cacheFile {
+		pool = newWARPPool(cacheFile)
+		service.MustRegister[*warpPool](ctx, pool)
 	}
 	return pool
 }
@@ -174,6 +183,8 @@ type warpProfiles struct {
 	owner  string
 	pool   *warpPool
 	once   sync.Once
+	loaded atomic.Bool // pool is set; release may come from another goroutine
+	closed atomic.Bool // released: nothing is leased to it any more
 }
 
 func newWARPProfiles(ctx context.Context, logger log.ContextLogger, owner string) *warpProfiles {
@@ -189,11 +200,25 @@ func loadWARPProfiles(ctx context.Context, logger log.ContextLogger, owner strin
 
 func (s *warpProfiles) ensureLoaded() {
 	s.once.Do(func() {
-		s.pool = poolFor(service.FromContext[adapter.CacheFile](s.ctx))
+		s.pool = poolFor(s.ctx)
+		s.loaded.Store(true)
 	})
 	s.pool.access.Lock()
 	s.pool.loadLocked(s.ctx, s.logger, s.owner)
 	s.pool.access.Unlock()
+}
+
+// leasable says whether s may have a device that holders have. It may be the one of the same endpoint
+// before a hot reload: a replaced endpoint is closed only once the new one has started.
+func (s *warpProfiles) leasable(holders []*warpProfiles) bool {
+	return !slices.ContainsFunc(holders, func(holder *warpProfiles) bool { return holder.owner != s.owner })
+}
+
+// leaseLocked gives profile to s until its release; the pool's access is held.
+func (s *warpProfiles) leaseLocked(profile *warpProfile) {
+	if !s.closed.Load() && !slices.Contains(s.pool.leases[profile], s) {
+		s.pool.leases[profile] = append(s.pool.leases[profile], s)
+	}
 }
 
 // usable returns the device of kind this endpoint leases, leasing one when it has none: the one
@@ -218,12 +243,13 @@ func (s *warpProfiles) usable(kind string) *warpProfile {
 				continue
 			}
 		}
-		holder, leased := pool.leases[profile]
+		holders := pool.leases[profile]
 		switch {
-		case leased && holder == s.owner:
-			return profile
-		case leased:
+		case !s.leasable(holders):
 			continue // another endpoint's
+		case len(holders) > 0:
+			s.leaseLocked(profile)
+			return profile
 		case profile.Owner == s.owner:
 			free = profile // the one it used before comes first
 		case free == nil || free.Owner != s.owner:
@@ -233,7 +259,7 @@ func (s *warpProfiles) usable(kind string) *warpProfile {
 	if free == nil {
 		return nil
 	}
-	pool.leases[free] = s.owner
+	s.leaseLocked(free)
 	if free.Owner != s.owner {
 		free.Owner = s.owner
 		pool.saveLocked()
@@ -261,7 +287,7 @@ func (s *warpProfiles) add(profile *warpProfile) {
 	defer s.pool.access.Unlock()
 	profile.Owner = s.owner
 	s.pool.profiles = append(s.pool.profiles, profile)
-	s.pool.leases[profile] = s.owner
+	s.leaseLocked(profile)
 	s.pool.saveLocked()
 }
 
@@ -278,16 +304,21 @@ func (s *warpProfiles) retire(profile *warpProfile, reason string) {
 	s.pool.saveLocked()
 }
 
-// release gives the endpoint's devices back to the pool, when it closes.
+// release gives the endpoint's devices back to the pool, when it closes. One that the endpoint in its
+// place has too stays with that.
 func (s *warpProfiles) release() {
-	if s.pool == nil {
+	s.closed.Store(true)
+	if !s.loaded.Load() { // a start may be loading them right now
 		return
 	}
 	s.pool.access.Lock()
 	defer s.pool.access.Unlock()
-	for profile, holder := range s.pool.leases {
-		if holder == s.owner {
+	for profile, holders := range s.pool.leases {
+		holders = slices.DeleteFunc(holders, func(holder *warpProfiles) bool { return holder == s })
+		if len(holders) == 0 {
 			delete(s.pool.leases, profile)
+		} else {
+			s.pool.leases[profile] = holders
 		}
 	}
 }
@@ -305,7 +336,7 @@ func (w *WARPEndpoint) profileProblem(profile *warpProfile) (problem string, kno
 	var gone error
 	err := withWARPAPI(ctx, w.tag, &w.options.Profile, func(dialer N.Dialer) error {
 		var err error
-		device, err = cloudflare.NewCloudflareApiDetour(dialer).GetProfile(ctx, profile.Token, profile.ID)
+		device, err = cloudflare.NewCloudflareApiDetour(ctx, dialer).GetProfile(ctx, profile.Token, profile.ID)
 		if cloudflare.DeviceGone(err) {
 			gone = err
 			return nil // Cloudflare answered: no other path will say otherwise

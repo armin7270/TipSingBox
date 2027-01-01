@@ -4,17 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/transport/call/common"
 	"github.com/sagernet/sing-box/transport/call/tunnel"
 	"github.com/sagernet/sing/common/logger"
-	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/google/uuid"
@@ -50,8 +49,9 @@ type Bridge struct {
 	relay        atomic.Pointer[SFURelay]
 	ctx          context.Context // the bridge runs until it is cancelled (Close)
 	cancel       context.CancelFunc
+	dnsRouter    adapter.DNSRouter
 	connInfo     *ConnInfo
-	config       TMConfig
+	config       TelemostConfig
 	cookieStr    string
 	pubSeq       int
 	subSeq       int
@@ -74,8 +74,8 @@ type Bridge struct {
 	seenPids       map[string]bool
 }
 
-func tmRequest(dialer N.Dialer, method, path string, body any, cookieStr string, cfg TMConfig) ([]byte, int, error) {
-	c := Client{HTTP: common.HttpClient(dialer), Cookie: cookieStr, AppVersion: cfg.AppVersion, InstanceID: clientInstanceID}
+func tmRequest(ctx context.Context, dialer N.Dialer, method, path string, body any, cookieStr string, cfg TelemostConfig) ([]byte, int, error) {
+	c := Client{HTTP: common.HttpClientContext(ctx, dialer), Cookie: cookieStr, AppVersion: cfg.AppVersion, InstanceID: clientInstanceID}
 	return c.Do(method, path, body)
 }
 
@@ -88,7 +88,7 @@ func parseICEServersJSON(raw json.RawMessage) []webrtc.ICEServer {
 	json.Unmarshal(raw, &rawIce)
 	var out []webrtc.ICEServer
 	for _, s := range rawIce {
-		ice := webrtc.ICEServer{URLs: s.URLs}
+		ice := webrtc.ICEServer{URLs: common.NormalizeICEURLs(s.URLs)}
 		if s.Username != "" {
 			ice.Username = s.Username
 			ice.Credential = s.Credential
@@ -98,8 +98,8 @@ func parseICEServersJSON(raw json.RawMessage) []webrtc.ICEServer {
 	return out
 }
 
-func getConnection(dialer N.Dialer, cookieStr, confURL string, cfg TMConfig) (*ConnInfo, error) {
-	r, status, err := tmRequest(dialer, "GET",
+func getConnection(ctx context.Context, dialer N.Dialer, cookieStr, confURL string, cfg TelemostConfig) (*ConnInfo, error) {
+	r, status, err := tmRequest(ctx, dialer, "GET",
 		"/conferences/"+confURL+"/connection?next_gen_media_platform_allowed=true&display_name=Headless&waiting_room_supported=true",
 		nil, cookieStr, cfg)
 	if err != nil {
@@ -134,13 +134,13 @@ func getConnection(dialer N.Dialer, cookieStr, confURL string, cfg TMConfig) (*C
 	}, nil
 }
 
-func joinExistingConference(dialer N.Dialer, cookieStr, conferenceURI string, cfg TMConfig, logger logger.ContextLogger) (*ConnInfo, error) {
+func joinExistingConference(ctx context.Context, dialer N.Dialer, cookieStr, conferenceURI string, cfg TelemostConfig, logger logger.ContextLogger) (*ConnInfo, error) {
 	conferenceURI = strings.TrimSpace(conferenceURI)
 	if conferenceURI == "" {
 		return nil, fmt.Errorf("empty -tm-link")
 	}
 	logger.Info(fmt.Sprintf("[auth] Joining existing conference: %s", conferenceURI))
-	info, err := getConnection(dialer, cookieStr, url.QueryEscape(conferenceURI), cfg)
+	info, err := getConnection(ctx, dialer, cookieStr, url.QueryEscape(conferenceURI), cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -150,9 +150,9 @@ func joinExistingConference(dialer N.Dialer, cookieStr, conferenceURI string, cf
 	return info, nil
 }
 
-func CreateAndJoinCall(dialer N.Dialer, cookieStr string, cfg TMConfig, logger logger.ContextLogger) (*ConnInfo, error) {
+func CreateAndJoinCall(ctx context.Context, dialer N.Dialer, cookieStr string, cfg TelemostConfig, logger logger.ContextLogger) (*ConnInfo, error) {
 	logger.Info("[auth] Creating conference...")
-	r, status, err := tmRequest(dialer, "POST", "/conferences?next_gen_media_platform_allowed=true",
+	r, status, err := tmRequest(ctx, dialer, "POST", "/conferences?next_gen_media_platform_allowed=true",
 		struct{}{}, cookieStr, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create conference: %w", err)
@@ -169,7 +169,7 @@ func CreateAndJoinCall(dialer N.Dialer, cookieStr string, cfg TMConfig, logger l
 	}
 	logger.Info(fmt.Sprintf("[auth] Conference: %s", conf.URI))
 	logger.Debug("[auth] Getting connection...")
-	info, err := getConnection(dialer, cookieStr, url.QueryEscape(conf.URI), cfg)
+	info, err := getConnection(ctx, dialer, cookieStr, url.QueryEscape(conf.URI), cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +592,7 @@ func (b *Bridge) parseICEServers(sh map[string]any) {
 				}
 			}
 		}
-		ice := webrtc.ICEServer{URLs: urls}
+		ice := webrtc.ICEServer{URLs: common.NormalizeICEURLs(urls)}
 		if u, ok := sm["username"].(string); ok && u != "" {
 			ice.Username = u
 			ice.Credential, _ = sm["credential"].(string)
@@ -604,7 +604,7 @@ func (b *Bridge) parseICEServers(sh map[string]any) {
 }
 
 func (b *Bridge) requestStates() error {
-	c := Client{HTTP: common.HttpClient(b.dialer), Cookie: b.cookieStr, AppVersion: b.config.AppVersion, InstanceID: clientInstanceID}
+	c := Client{HTTP: common.HttpClientContext(b.ctx, b.dialer), Cookie: b.cookieStr, AppVersion: b.config.AppVersion, InstanceID: clientInstanceID}
 	return c.RequestStates(b.connInfo.ConferenceURI, b.connInfo.PeerID)
 }
 
@@ -705,7 +705,7 @@ func (b *Bridge) kickStaleSelves() {
 func (b *Bridge) kickPeer(peerID string) error {
 	confURL := url.QueryEscape(b.connInfo.ConferenceURI)
 	b.logger.Debug(fmt.Sprintf("[tm-ws] Kicking %s", peerID))
-	body, status, err := tmRequest(b.dialer, "POST", "/conferences/"+confURL+"/commands/kick?peer_id="+url.QueryEscape(peerID)+"&with_ban=false",
+	body, status, err := tmRequest(b.ctx, b.dialer, "POST", "/conferences/"+confURL+"/commands/kick?peer_id="+url.QueryEscape(peerID)+"&with_ban=false",
 		nil, b.cookieStr, b.config)
 	if err != nil {
 		return err
@@ -718,7 +718,7 @@ func (b *Bridge) kickPeer(peerID string) error {
 
 func (b *Bridge) pollAndAdmit() {
 	confURL := url.QueryEscape(b.connInfo.ConferenceURI)
-	r, status, err := tmRequest(b.dialer, "GET", "/conferences/"+confURL+"/waiting-rooms/peers", nil, b.cookieStr, b.config)
+	r, status, err := tmRequest(b.ctx, b.dialer, "GET", "/conferences/"+confURL+"/waiting-rooms/peers", nil, b.cookieStr, b.config)
 	if err != nil || status != 200 {
 		return
 	}
@@ -763,7 +763,7 @@ func (b *Bridge) pollAndAdmit() {
 	}
 	p := resp.Peers[0]
 	b.logger.Debug(fmt.Sprintf("[tm-ws] Admitting %s (%s)", p.State.DisplayName, p.PeerID))
-	tmRequest(b.dialer, "PUT", "/conferences/"+confURL+"/commands/admit?peer_id="+url.QueryEscape(p.PeerID),
+	tmRequest(b.ctx, b.dialer, "PUT", "/conferences/"+confURL+"/commands/admit?peer_id="+url.QueryEscape(p.PeerID),
 		nil, b.cookieStr, b.config)
 }
 
@@ -778,6 +778,8 @@ func (b *Bridge) initRelay() error {
 	b.subSeq = 0
 	b.initBundleSent = false
 	relay := NewSFURelay(b.logger)
+	relay.dialer = b.dialer
+	relay.dnsRouter = b.dnsRouter
 	relay.readBufSize = b.readBuf
 	obf, err := tunnel.NewTunnelObfuscator(tunnel.DeriveSecretFromJoinLink(b.connInfo.ConferenceURI))
 	if err != nil {
@@ -873,9 +875,7 @@ func (b *Bridge) Run() {
 	wsHeader := headless.ChromeWindows.Headers(headless.DestWebSocket)
 	wsHeader.Set("Origin", tmOrigin)
 	wsDialer := headless.ChromeWindows.WebSocketDialer(headless.TLSOptions{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return b.dialer.DialContext(ctx, network, M.ParseSocksaddr(addr))
-		},
+		DialContext: common.DialContext(b.dialer),
 	})
 	defer func() {
 		if relay := b.relay.Swap(nil); relay != nil {
@@ -971,7 +971,7 @@ func (b *Bridge) Run() {
 		if !b.sleep(3 * time.Second) {
 			return
 		}
-		newConn, err := getConnection(b.dialer, b.cookieStr, url.QueryEscape(b.connInfo.ConferenceURI), b.config)
+		newConn, err := getConnection(b.ctx, b.dialer, b.cookieStr, url.QueryEscape(b.connInfo.ConferenceURI), b.config)
 		if err != nil {
 			b.logger.Warn(fmt.Sprintf("[rejoin] Failed: %v, retrying in 5s...", err))
 			b.sleep(5 * time.Second)

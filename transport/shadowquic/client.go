@@ -111,6 +111,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 		DisablePathMTUDiscovery: !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
 		EnableDatagrams:         !options.UDPOverStream,
 		KeepAlivePeriod:         clientKeepAlivePeriod, //H
+		MaxIncomingUniStreams:   maxStreams,            //H: with udp_over_stream each address that answers has one
 	}
 	client := &Client{
 		ctx:               options.Context,
@@ -162,7 +163,7 @@ func NewSunnyQUICClient(options SunnyQUICClientOptions) (*Client, error) {
 func (c *Client) offer(ctx context.Context) (*clientQUICConnection, error) {
 	c.connAccess.Lock()
 	conn := c.conn
-	if conn != nil && conn.active() {
+	if conn != nil && conn.active() && !conn.hLeave() { //H
 		c.connAccess.Unlock()
 		return conn, nil
 	}
@@ -314,7 +315,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 		quicConn.releaseStream(false)
 		return nil, err
 	}
-	return newClientPacketConn(c.ctx, quicConn, control, c.udpOverStream), nil
+	return newClientPacketConn(c.ctx, quicConn, control, c.udpOverStream, KeepSessionFromContext(ctx)), nil //H
 }
 
 func (c *Client) Close() error {
@@ -373,6 +374,7 @@ type clientQUICConnection struct {
 
 	streams   int
 	closeIdle *atomic.Bool
+	hSilence  hSilence //H: h_client_silence.go
 
 	access     sync.Mutex
 	sendID     uint16
@@ -407,7 +409,7 @@ func (c *clientQUICConnection) acquireStream() bool {
 func (c *clientQUICConnection) releaseStream(keepSession bool) {
 	c.access.Lock()
 	c.streams--
-	closed := c.closeIdle.Load() && !keepSession && c.streams == 0 && c.markClosedLocked()
+	closed := (c.closeIdle.Load() && !keepSession || c.hSilence.retired) && c.streams == 0 && c.markClosedLocked()
 	c.access.Unlock()
 	if closed {
 		c.closeTransport()
@@ -513,7 +515,7 @@ func (c *Client) sunnyQUICHandshake(ctx context.Context, quicConn *quic.Conn) er
 }
 
 func (c *Client) DialCustomCommandConn(ctx context.Context) (net.Conn, error) {
-	quicConn, err := c.offer(ctx)
+	quicConn, err := c.offerWithStream(ctx) //H: its Close releases a stream
 	if err != nil {
 		return nil, err
 	}

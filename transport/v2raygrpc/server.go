@@ -47,13 +47,12 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 		}))
 	}
 	server := &Server{ctx, logger, handler, grpc.NewServer(serverOptions...)}
-	serviceName, streamName := grpcname.Names(options.ServiceName)                     //H: Xray's custom paths
-	RegisterGunServiceCustomNameServer(server.server, server, serviceName, streamName) //H
+	serviceName, streamName := grpcname.Names(options.ServiceName)                                             //H: Xray's custom paths
+	hRegisterServer(server.server, server, serviceName, streamName, grpcname.MultiStream(options.ServiceName)) //H
 	return server, nil
 }
 
 func (s *Server) Tun(server GunService_TunServer) error {
-	conn := NewGRPCConn(server, nil)
 	var source M.Socksaddr
 	if remotePeer, loaded := peer.FromContext(server.Context()); loaded {
 		source = M.SocksaddrFromNet(remotePeer.Addr)
@@ -70,9 +69,11 @@ func (s *Server) Tun(server GunService_TunServer) error {
 		}
 	}
 	done := make(chan struct{})
-	go s.handler.NewConnectionEx(log.ContextWithNewID(s.ctx), conn, source, M.Socksaddr{}, N.OnceClose(func(it error) {
+	onClose := N.OnceClose(func(error) {
 		close(done)
-	}))
+	})
+	conn := NewGRPCConn(server, onClose)
+	go s.handler.NewConnectionEx(log.ContextWithNewID(s.ctx), conn, source, M.Socksaddr{}, onClose)
 	<-done
 	return nil
 }

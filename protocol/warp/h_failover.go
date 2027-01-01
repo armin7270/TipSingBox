@@ -3,6 +3,7 @@ package warp
 import (
 	"bufio"
 	"context"
+	"errors"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -14,15 +15,16 @@ import (
 	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/hiddify/edgescan"
+	"github.com/sagernet/sing-box/hiddify/portroam"
 	"github.com/sagernet/sing-box/hiddify/rating"
 	"github.com/sagernet/sing-box/hiddify/warpscan"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-wireguard/hiddify"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
-	"github.com/sagernet/wireguard-go/hiddify"
 )
 
 // With the scanner enabled, WARP keeps a score for each endpoint on each network (see
@@ -117,7 +119,7 @@ func (w *WARPEndpoint) connect(session *warpSession, config *C.WARPConfig) {
 				}
 			}
 			if !tookLastWay {
-				results, err := w.searchWithin(session.ctx, failover, nil, true, false)
+				results, err := w.searchWithin(session.ctx, failover, w.withoutData.exclude(), true, false)
 				deepPending = err != nil && edgescan.ConfiguredDeep(searchOptions(w.options.Scanner))
 				if err != nil {
 					w.logger.WarnContext(w.ctx, err, ", using the profile's endpoint")
@@ -214,10 +216,11 @@ func (w *WARPEndpoint) newInner(config *C.WARPConfig, peerAddr string, peerPort 
 	)
 	mode := w.activeMode()                   // read once: auto mode may choose another tunnel meanwhile, and the options are the tunnel's
 	options := w.peerOptions(mode, peerAddr) // with the noise the scanner found, and the plan of the profile's peer
+	ctx, roamer := w.roamContext()
 	if mode == modeAWG {
-		inner, err = createWARPAwgEndpoint(w.ctx, w.router, w.logger, w.tag, options, config, peerAddr, peerPort, config.Peers[0].PublicKey)
+		inner, err = createWARPAwgEndpoint(ctx, w.router, w.logger, w.tag, options, config, peerAddr, peerPort, config.Peers[0].PublicKey)
 	} else {
-		inner, err = createWARPWireGuardEndpoint(w.ctx, w.router, w.logger, w.tag, options, config, peerAddr, peerPort, config.Peers[0].PublicKey)
+		inner, err = createWARPWireGuardEndpoint(ctx, w.router, w.logger, w.tag, options, config, peerAddr, peerPort, config.Peers[0].PublicKey)
 	}
 	if err != nil {
 		return nil, err
@@ -227,6 +230,11 @@ func (w *WARPEndpoint) newInner(config *C.WARPConfig, peerAddr string, peerPort 
 	if err = adapter.StartLate(w.scope, "endpoint/"+inner.Type()+"["+w.tag+"]", inner); err != nil {
 		return nil, E.Cause(err, "start WARP endpoint")
 	}
+	if roamer != nil {
+		roamer.SetProbe(portroam.DNSProbe(w.ctx, inner, roamProbeServer))
+		w.logger.InfoContext(w.ctx, "WARP: the line cuts connections off after a while: the session moves between WARP's addresses")
+	}
+	w.roamer.Store(roamer)
 	return inner, nil
 }
 
@@ -396,7 +404,7 @@ func (w *WARPEndpoint) noiseCandidates(failover *warpFailover, networkName strin
 	for i, method := range ordered {
 		candidates[i] = byMethod[method]
 	}
-	return candidates
+	return w.withoutData.last(candidates)
 }
 
 // noiseCount is the most endpoints a scan with the i-th noise of candidates probes: the full count
@@ -480,10 +488,11 @@ func (w *WARPEndpoint) scanWith(ctx context.Context, failover *warpFailover, exc
 			Network:  network.Name,
 			Exclude:  exclude,
 			Probe:    probe,
+			Colos:    w.colos(),
 		})
 		if err != nil {
 			lastErr = err
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, edgescan.ErrUnwantedColo) { // another noise leads to the same data centers
 				break
 			}
 			failed = append(failed, warpscan.NoiseMethod(noise))
@@ -542,6 +551,10 @@ func (w *WARPEndpoint) saveScores(failover *warpFailover) {
 // and checks the endpoint in use on the new network.
 func (w *WARPEndpoint) InterfaceUpdated(ctx context.Context) {
 	w.clearFailedModes()      //H: auto mode: on a new network every tunnel may connect again
+	w.fruitless.Store(0)      //H
+	w.wakeRace()              //H: a wait for the next race ends: it was for the last network
+	w.withoutData.clear()     //H
+	w.colos().Reset()         //H: the same addresses may lead to other data centers
 	w.ratedNetwork.Store(nil) // the tunnel ratings wait for the new network's name
 	w.mtx.Lock()
 	inner := w.endpoint
@@ -641,10 +654,16 @@ func (w *WARPEndpoint) check(session *warpSession, networkChanged bool) {
 		w.logger.ErrorContext(w.ctx, err)
 		return
 	}
+	var unwanted error // it answers, but on the new network it leads to a data center that is left out
 	for range probeAttempts {
 		ctx, cancel := context.WithTimeout(session.ctx, 3*time.Second)
 		rtt, err := probe(ctx, failover.current)
 		cancel()
+		if err == nil && networkChanged {
+			if unwanted = w.colos().Check(session.ctx, failover.current.Addr()); unwanted != nil && session.ctx.Err() == nil {
+				break
+			}
+		}
 		if err == nil {
 			failover.book.Success(network, failover.current, rtt, time.Now())
 			w.saveScores(failover)
@@ -654,14 +673,20 @@ func (w *WARPEndpoint) check(session *warpSession, networkChanged bool) {
 			return
 		}
 	}
-	w.logger.WarnContext(w.ctx, "WARP: endpoint ", failover.current, " does not answer, looking for another")
+	if unwanted != nil {
+		w.logger.WarnContext(w.ctx, "WARP: endpoint ", failover.current, " answers, but ", unwanted, "; looking for another")
+	} else {
+		w.logger.WarnContext(w.ctx, "WARP: endpoint ", failover.current, " does not answer, looking for another")
+	}
 	results, err := w.search(session.ctx, failover, []netip.AddrPort{failover.current})
 	if err != nil {
 		// no endpoint answers: the network is down, not the endpoint in use
 		w.logger.WarnContext(w.ctx, err, ", keeping ", failover.current)
 		return
 	}
-	failover.book.Failure(network, failover.current, time.Now()) // another answers: this one is the problem
+	if unwanted == nil {
+		failover.book.Failure(network, failover.current, time.Now()) // another answers: this one is the problem
+	}
 	w.saveScores(failover)
 	best := results[0].AddrPort
 	replaced, err := w.replaceInner(session.done, failover.config, best.Addr().String(), best.Port())
@@ -706,6 +731,17 @@ func peerStatus(inner adapter.Outbound) (lastHandshake time.Time, tx uint64) {
 	}
 	if seconds > 0 || nanoseconds > 0 {
 		lastHandshake = time.Unix(seconds, nanoseconds)
+	}
+	return
+}
+
+// ipcSum adds up the values of key, such as "rx_bytes=", of all peers in a device's status.
+func ipcSum(status string, key string) (sum uint64) {
+	for line := range strings.Lines(status) {
+		if value, found := strings.CutPrefix(line, key); found {
+			count, _ := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+			sum += count
+		}
 	}
 	return
 }

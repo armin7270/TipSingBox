@@ -44,9 +44,18 @@ type TunnelOptions struct {
 	// DataCheck checks that packets flow on each leg once CONNECT-IP succeeds (see
 	// DataCheckOptions); the zero value is off. //H
 	DataCheck DataCheckOptions //H
+	// FlowServers are other endpoints than endpoint that the search for a connection that is not cut
+	// off goes to as well (see h_flow_search.go); nil is none. //H
+	FlowServers func(endpoint net.Addr) []net.Addr //H
+	// StallTimeout drops a connection that carries packets out and none in for this long, and
+	// leaves its endpoint (see h_stall.go); 0 is off. //H
+	StallTimeout time.Duration //H
 	// Handoff makes each HTTP/3 connection through a detour and then moves it to Dialer (see
 	// HandoffOptions); the zero value is off. //H
 	Handoff HandoffOptions //H
+	// DisableConnectionID connects over HTTP/3 without a QUIC connection ID of this side (see
+	// h_connection_id.go). //H
+	DisableConnectionID bool //H
 	// ConnectURI is the URI template of the CONNECT-IP request; DefaultConnectURI when empty.
 	ConnectURI string
 }
