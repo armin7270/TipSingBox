@@ -89,6 +89,7 @@ type OutboundMonitoring struct {
 	exitIPs          exitIpInfos               // H: the exit IP info by server address, see h_exit_ipinfo.go
 	ipLookups        chan struct{}             // H: a slot per running exit IP lookup, see h_exit_ipinfo.go
 	ipLookingUp      sync.Map                  // H: the outbounds (adapter.Outbound) whose exit IP lookup runs, see h_exit_ipinfo.go
+	ipWaiting        ipLookupQueue             // H: the exit IP lookups that wait for a slot, see h_exit_ipinfo.go
 	currentLinkIndex atomic.Uint32
 	access           sync.Mutex
 	idleTimeout      atomic.Int64 // H: a time.Duration, see idle(); a hot reload sets it
@@ -100,6 +101,7 @@ type OutboundMonitoring struct {
 	onDemand         []time.Duration                     // H: see option.MonitoringOptions.OnDemandTimeouts
 	parkLazy         atomic.Bool                         // H: keep top is on: the lazy outbounds not in active rest, see h_parked.go
 	keepTop          keepTopState                        // H: see h_keep_top.go
+	keepTopSeparate  atomic.Pointer[[]*keepTopState]     // H: see h_keep_top_separate.go
 	parkAccess       sync.Mutex                          // H: one SetActive at a time
 	active           atomic.Pointer[map[string]struct{}] // H: the lazy outbounds that do not rest
 	workersCount     int
@@ -118,19 +120,27 @@ type OutboundMonitoring struct {
 	earlyObservers map[string]*Broadcaster[GroupEvent] //H
 
 	cacheDirty atomic.Bool
+	remembered *rememberedResults // H: the results of outbounds the config no longer has, see h_remembered.go
 
 	failureCheck atomic.Pointer[failureCheck] // H: nil is off; a hot reload sets it, see h_failure_check.go
 	dialFailures sync.Map                     // H: *dialFailures by outbound tag, see h_failure_check.go
+	siteFailures siteFailures                 // H: the sites that fail through an outbound, see h_site_failures.go
+	outage       outageState                  // H: whether no proxy works, see h_outage.go
 	answered     answeredHosts                // H: the hosts that answered through any outbound, see h_failure_check.go
+	siteRoutes   siteRoutes                   // H: see h_site_routes.go
+
+	transferStop atomic.Pointer[context.CancelFunc] // H: ends the transfer check that runs; nil when none does, see h_transfer_rest.go
 
 	cycleSeq     atomic.Uint64 // H: a typed atomic, 8-byte aligned also on 32-bit ARM, where a bare uint64 used with atomic.AddUint64 panics
 	cycleRunning atomic.Bool
 	networkSeq   atomic.Uint64 //H: counts network resets, see executeTask
 
-	networkRetest *time.Timer  // H: the pending retest after a network change, guarded by access
-	cycleAgain    atomic.Bool  // H: a cycle that ran during a network change runs once more
-	periodicCycle atomic.Bool  // H: the running cycle is a regular one of the schedule, see h_cycle.go
-	cycleStarted  atomic.Value // H: time.Time, see CycleStartedAt
+	retestGap     time.Duration // H: see h_retest_gap.go
+	networkRetest *time.Timer   // H: the pending retest after a network change, guarded by access
+	retestOnWake  atomic.Bool   // H: a retest waits for the device to wake, see h_retest_sleep.go
+	cycleAgain    atomic.Bool   // H: a cycle that ran during a network change runs once more
+	periodicCycle atomic.Bool   // H: the running cycle is a regular one of the schedule, see h_cycle.go
+	cycleStarted  atomic.Value  // H: time.Time, see CycleStartedAt
 
 	workerWG    sync.WaitGroup
 	schedulerWG sync.WaitGroup
@@ -141,6 +151,7 @@ type OutboundMonitoring struct {
 // which closes every connection, the running URL tests included.
 func (m *OutboundMonitoring) InterfaceUpdated(ctx context.Context) {
 	m.networkSeq.Add(1)
+	m.stopTransfers() //H
 }
 
 // NetworkChanged makes every outbound be tested again once the network has settled: what was
@@ -168,17 +179,23 @@ func (m *OutboundMonitoring) retestAll() {
 		return
 	default:
 	}
+	if m.retestAsleep() { //H: see h_retest_sleep.go
+		m.logger.Info("network changed while the device sleeps: every outbound is tested once it wakes") //H
+		return                                                                                           //H
+	} //H
 	m.logger.Info("network changed, testing every outbound again")
+	m.siteFailures.clear() //H: failed on the old network, or while there was none
 	for _, state := range m.reg().outbounds {
 		state.mu.Lock()
 		state.invalid = true
 		state.mu.Unlock()
+		state.dropWaiting() //H: every outbound is tested now
 	}
 	m.Touch()
 	m.periodicCycle.Store(false) //H: the results are of the old network; the groups take the new ones at once
 	if !m.startCycleOnce() {
 		// a cycle is running: its results may predate the change, so it runs once more
-		m.cycleAgain.Store(true)
+		m.runAgain() //H
 	}
 }
 
@@ -319,6 +336,10 @@ func NewOutboundMonitoring(ctx context.Context, logger log.ContextLogger, option
 		options.DebounceWindow = badoption.Duration(defaultDebounceWindow)
 	}
 	onDemand := onDemandTimeouts(options.OnDemandTimeouts) //H
+	retestGap := options.RetestGap.Build()                 //H
+	if retestGap <= 0 {                                    //H
+		retestGap = defaultRetestGap //H
+	} //H
 
 	var history adapter.URLTestHistoryStorage
 	if historyFromCtx := service.PtrFromContext[urltest.HistoryStorage](ctx); historyFromCtx != nil {
@@ -348,7 +369,9 @@ func NewOutboundMonitoring(ctx context.Context, logger log.ContextLogger, option
 		workersCount:   options.Workers,
 		urlTestTimeout: options.URLTestTimeout.Build(),
 		debounceWindow: options.DebounceWindow.Build(),
-		onDemand:       onDemand, //H
+		onDemand:       onDemand,                                 //H
+		retestGap:      retestGap,                                //H
+		remembered:     newRememberedResults(options.Remembered), //H: see h_remembered.go
 
 		normalQueue: make(chan *testTask, 10000),
 		silentTests: make(chan struct{}, (silentFactor-1)*options.Workers), //H
@@ -372,7 +395,9 @@ func NewOutboundMonitoring(ctx context.Context, logger log.ContextLogger, option
 
 func (m *OutboundMonitoring) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage == adapter.StartStateInitialize {
-		scope.Add(m.Close) // H: closed with the box
+		scope.Add(m.Close)            // H: closed with the box
+		m.ipLookupsFollowPause(scope) //H
+		m.transfersFollowPause(scope) //H
 	}
 	m.logger.Info("starting outbound monitoring ", stage)
 	switch stage {
@@ -404,6 +429,7 @@ func (m *OutboundMonitoring) Start(stage adapter.StartStage, scope *adapter.Scop
 		m.started = true            //H: read by Touch and NetworkChanged under access
 		m.access.Unlock()           //H
 		m.keepTopFollowPause(scope) //H
+		m.retestFollowPause(scope)  //H
 		m.keepTopEvaluate()         // H: the selectors have their selection now
 		m.testSelections()          // H: the selected proxies first, before the cycle Touch starts
 		m.Touch()
@@ -451,9 +477,9 @@ func (m *OutboundMonitoring) SignalChange(outboundTag string) error {
 	}
 	m.signalChange(outboundTag, make(map[string]bool))
 	m.flushSelectionEvents(outboundTag)
-	m.testParents(outboundTag, true)
-	m.testSelected(outboundTag) // H: the new selection itself, now
-	m.keepTopEvaluate()         // H: a selected lazy outbound comes out of rest
+	m.testDependents(outboundTag) //H
+	m.testSelected(outboundTag)   // H: the new selection itself, now
+	m.keepTopEvaluate()           // H: a selected lazy outbound comes out of rest
 	return nil
 }
 
@@ -499,8 +525,8 @@ func (m *OutboundMonitoring) signalChange(outboundTag string, visited map[string
 	}
 }
 func (m *OutboundMonitoring) TestNow(outboundTag string) error {
-	m.keepTopAsked() //H
-	m.testParents(outboundTag, true)
+	m.keepTopAsked()                                            //H
+	m.testDependents(outboundTag)                               //H
 	return m.testNow(outboundTag, true, "asked for by the app") //H
 }
 func (m *OutboundMonitoring) testNow(outboundTag string, priority bool, reason string) error { //H: reason
@@ -532,19 +558,6 @@ func (m *OutboundMonitoring) testNow(outboundTag string, priority bool, reason s
 	return nil
 }
 
-func (m *OutboundMonitoring) testParents(outboundTag string, first bool) {
-	state := m.getState(outboundTag)
-	if state == nil {
-		return
-	}
-	if _, ok := m.reg().groups[outboundTag]; !ok && !first {
-		m.testNow(outboundTag, true, "goes through what changed") //H
-	}
-	for _, dep := range state.dependenciesInverse {
-		m.testParents(dep, false)
-	}
-}
-
 // InvalidateTest marks the cached test result as invalid so it will be retested.
 func (m *OutboundMonitoring) InvalidateTest(outboundTag string) error {
 	state := m.getState(outboundTag)
@@ -555,12 +568,17 @@ func (m *OutboundMonitoring) InvalidateTest(outboundTag string) error {
 	state.invalid = true
 	state.mu.Unlock()
 
-	m.enqueueTask(&testTask{
-		outboundTag: outboundTag,
-		cycleID:     m.cycleSeq.Load(),
-		priority:    true,
-		reason:      "a connection through it failed", //H
-	})
+	m.afterGap(state, false, func(due bool) { //H: not one ping after the other, see h_retest_gap.go
+		if !due { //H
+			return //H
+		} //H
+		m.enqueueTask(&testTask{
+			outboundTag: outboundTag,
+			cycleID:     m.cycleSeq.Load(),
+			priority:    true,
+			reason:      "a connection through it failed", //H
+		})
+	}) //H
 
 	return nil
 }
@@ -603,6 +621,11 @@ func (m *OutboundMonitoring) Close() error {
 			m.networkRetest = nil
 		}
 		m.access.Unlock()
+		m.keepTopClose()                          //H
+		m.outageStop()                            //H
+		for _, state := range m.reg().outbounds { //H
+			state.dropWaiting() //H
+		} //H
 
 		// close(m.priorityQueue)
 		// close(m.normalQueue)
@@ -717,7 +740,7 @@ func (m *OutboundMonitoring) executeTask(task *testTask) {
 		state.mu.Unlock()
 		m.logger.Info("MONITORING test ", task.outboundTag, ": ", task.reason, testKind(task, known, knownFromCache))       //H
 		interim := func(history adapter.URLTestHistory, tentative bool) { m.applyInterim(task, state, history, tentative) } //H
-		sites, needProof := sitesOf(task, state)                                                                            //H: a URL test that answers is not the result yet, see carriesSites
+		sites, needProof := m.sitesOf(task, state)                                                                          //H: a URL test that answers is not the result yet, see carriesSites
 		if len(sites) > 0 {                                                                                                 //H
 			interim = tentativeOnly(interim) //H
 		} //H
@@ -736,8 +759,8 @@ func (m *OutboundMonitoring) executeTask(task *testTask) {
 			delay, err = m.tester(m.ctx, task.outboundTag, interim, task.staged, worked)
 		}
 		if err != nil && !testedAgain && m.asksAgain(task, state, worked) { //H: one miss does not close its connections
-			testedAgain = true                     //H
-			if !m.missedOnce(task, err, interim) { //H: closed meanwhile
+			testedAgain = true            //H
+			if !m.missedOnce(task, err) { //H: closed meanwhile
 				return //H
 			} //H
 			goto again //H
@@ -758,6 +781,7 @@ func (m *OutboundMonitoring) executeTask(task *testTask) {
 	case <-time.After(m.testHardLimit(task)): //H: the outbound ignored its deadline; see settleLate
 		m.settleLate(task, state)
 	}
+	state.testEnded() //H
 
 }
 
@@ -934,12 +958,8 @@ func (m *OutboundMonitoring) enqueueTask(task *testTask) bool {
 			return false
 		}
 		state.priorityQueued = true
-	} else {
-		if state.enqueuedCycle == task.cycleID {
-			return false
-		}
-		state.enqueuedCycle = task.cycleID
-		state.queued = true
+	} else if state.enqueuedCycle == task.cycleID { //H
+		return false
 	}
 	if task.priority {
 		// H: asked for, so run now, beside the cycle's tests, not behind them: the workers may all
@@ -948,9 +968,14 @@ func (m *OutboundMonitoring) enqueueTask(task *testTask) bool {
 		return true
 	}
 	select {
-	case m.normalQueue <- task:
+	case m.normalQueue <- task: // the worker that takes it waits for state.mu
+		state.enqueuedCycle = task.cycleID //H: only what is queued is marked: marked while the queue was full, it was in no later cycle
+		state.queued = true                //H
 		return true
 	default:
+		if task.waits > 0 { //H: a retry, still marked by its first turn
+			state.queued, state.enqueuedCycle = false, 0 //H
+		} //H
 		return false
 	}
 }
@@ -978,6 +1003,7 @@ func (m *OutboundMonitoring) applyResult(outcome testOutcome) *adapter.URLTestHi
 	}
 	if outcome.err == nil && outcome.history.Delay > 0 && outcome.history.Delay < TimeoutDelay { //H
 		state.history.LastGood = outcome.history.Delay //H
+		state.wayRetests = 0                           //H
 	} //H
 	state.history.Delay = outcome.history.Delay
 	state.history.Time = outcome.history.Time
@@ -1025,7 +1051,7 @@ func (m *OutboundMonitoring) collectCycleTargets() []string {
 	registry := m.reg()                                //H
 	tags := make([]string, 0, len(registry.outbounds)) //H
 
-	delays := make(map[string]uint16, len(tags))
+	results := make(map[string]*topPing, len(registry.outbounds)) //H
 
 	for _, tag := range registry.order { //H: in the order of the config: the first members of a subscription are tested first, not those a map happens to put first
 		state := registry.outbounds[tag]       //H
@@ -1040,14 +1066,14 @@ func (m *OutboundMonitoring) collectCycleTargets() []string {
 			state.mu.Unlock()
 			continue
 		}
-		if state.invalid || time.Since(state.history.Time) >= m.interval() { //H
+		if state.invalid || m.due(state.history.Time) { //H
 			tags = append(tags, tag)
-			delays[tag] = state.history.Delay
+			results[tag] = lastPing(&state.history) //H
 		}
 		state.mu.Unlock()
 	}
 
-	return cycleOrder(tags, delays) //H: untested members from the 10th, see cycleOrder
+	return testOrder(tags, results) //H
 }
 
 func (m *OutboundMonitoring) Touch() {
@@ -1094,24 +1120,11 @@ func (m *OutboundMonitoring) publishGroupEvent(groupTag string, since time.Time,
 	if !ok || grp.observer == nil {
 		return
 	}
-	tags := make([]string, 0, len(grp.outbounds))
-	for tag := range grp.outbounds {
-		state := m.reg().outbounds[tag]
-		if state == nil {
-			continue
-		}
-		state.mu.Lock()
-		if !state.history.Time.Before(since) {
-			tags = append(tags, tag)
-		}
-		state.mu.Unlock()
-	}
 	grp.observer.Publish(GroupEvent{
 		GroupTag: groupTag,
 		From:     since,
 		To:       time.Now(),
 		Priority: priority,
-		tags:     tags,
 	})
 }
 
@@ -1186,6 +1199,7 @@ func (m *OutboundMonitoring) retestDependents(tag string, visited map[string]boo
 		return
 	}
 	visited[tag] = true
+	inUse := m.selections() //H
 	for _, dependent := range state.dependenciesInverse {
 		if _, isGroup := m.reg().groups[dependent]; isGroup {
 			if m.groupUses(dependent, tag) { //H: what goes through the group was measured through tag only if it uses tag
@@ -1201,7 +1215,7 @@ func (m *OutboundMonitoring) retestDependents(tag string, visited map[string]boo
 		tested := !dependentState.from_cache && dependentState.history.Delay != 0
 		dependentState.mu.Unlock()
 		if tested {
-			m.testNow(dependent, true, "measured through "+tag+", which works again") //H
+			m.testDependent(dependent, inUse, "measured through "+tag+", which works again") //H
 		}
 	}
 }
@@ -1271,6 +1285,8 @@ type testTask struct {
 
 	sites     []string // H: hosts that failed through it, which must answer too, see h_failure_check.go
 	needProof bool     // H: they may be down themselves, see h_failure_proof.go
+
+	workedSince time.Time // H: it is thought to have worked all along since this failed test, see h_way.go
 }
 
 type testOutcome struct {
@@ -1304,6 +1320,10 @@ type outboundState struct {
 	// H: history is a staged test's early miss, not a result; confirmed is the last result
 	tentative bool
 	confirmed adapter.URLTestHistory
+	testedAt  time.Time    // H: when its last test ended, see h_retest_gap.go
+	waiting   *waitingTest // H: the test failed connections asked for, until its turn
+	// H: the tests made since it last answered because something was answered through it, see h_way.go
+	wayRetests int //H
 
 	history adapter.URLTestHistory
 }
@@ -1314,7 +1334,6 @@ type GroupEvent struct {
 	To       time.Time
 	// Priority is set for selection changes so OutboundsInfo can bypass its debounce.
 	Priority bool
-	tags     []string
 }
 
 type groupState struct {
@@ -1343,6 +1362,8 @@ func (m *OutboundMonitoring) saveHistory() error {
 		state.mu.Unlock()
 		history.OutboundData[tag] = &h
 	}
+	history.OutboundData = savedResults(history.OutboundData) //H: of an encrypted profile, without its servers
+	m.remembered.putInto(history.OutboundData)                //H
 	content, err := json.Marshal(history)
 	if err != nil {
 		m.logger.Error("failed to marshal outbound monitoring history: ", err)
@@ -1368,21 +1389,26 @@ func (m *OutboundMonitoring) loadHistory() *History {
 		m.logger.Error("failed to unmarshal outbound monitoring history: ", err)
 		return history
 	}
-	for tag, his := range history.OutboundData {
-		if state, ok := m.reg().outbounds[tag]; ok && his != nil {
+	others := make(map[string]adapter.URLTestHistory) //H
+	for tag, state := range m.reg().outbounds {       //H: by the outbound, whose result may be saved by its hiddenKey
+		if his := takeSaved(history.OutboundData, tag); his != nil { //H
 			if _, ok := m.reg().groups[tag]; ok {
 				continue
 			}
-			// H: a cached timeout stays one, so the cycle tests it last (cycleOrder)
+			// H: a cached timeout stays one, so the cycle tests it last (testOrder)
 			state.mu.Lock()
 			state.history = *his
-			state.history.IpInfoFromCache = his.IpInfo != nil             //H
-			state.history.IPv6FromCache = his.IPv6 != nil                 //H
-			state.history.ServerIpInfoFromCache = his.ServerIpInfo != nil //H
-			state.fillRegionFromName(tag)                                 //H: a flag in its name, when the cache has no IP info
+			markCached(&state.history)    //H
+			state.fillRegionFromName(tag) //H: a flag in its name, when the cache has no IP info
 			state.from_cache = true
 			state.mu.Unlock()
 		}
 	}
+	for tag, his := range history.OutboundData { //H
+		if his != nil { //H
+			others[tag] = *his //H: of another profile
+		} //H
+	} //H
+	m.remembered.add(others) //H
 	return history
 }

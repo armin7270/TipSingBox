@@ -46,15 +46,19 @@ its changes small and close to upstream so it can follow every sing-box release.
 - [VLESS encryption](docs/hiddify/features/protocols/vless-encryption.en.md),
   [Sudoku](docs/hiddify/features/protocols/sudoku.en.md),
   [Mieru](docs/hiddify/features/protocols/mieru.en.md),
+  [Tailscale](docs/hiddify/features/protocols/tailscale.en.md),
   [Juicity](docs/hiddify/features/protocols/juicity.en.md),
   [ShadowQUIC](docs/hiddify/features/protocols/shadowquic.en.md),
   [TrustTunnel](docs/hiddify/features/protocols/trusttunnel.en.md),
   [SSH](docs/hiddify/features/protocols/ssh.en.md),
+  [OpenConnect (AnyConnect)](docs/hiddify/features/protocols/openconnect.en.md),
+  [SSTP](docs/hiddify/features/protocols/sstp.en.md) with a custom path and behind an HTTPS proxy,
   [Psiphon](docs/hiddify/features/protocols/psiphon.en.md),
   [DNSTT](docs/hiddify/features/protocols/dnstt.en.md),
   [MasterDNS](docs/hiddify/features/protocols/masterdns.en.md),
   [Soar](docs/hiddify/features/protocols/soar.en.md),
   [GooseRelay](docs/hiddify/features/protocols/gooserelay.en.md),
+  [Hysteria2 as a WebRTC call](docs/hiddify/features/protocols/hysteria2-webrtc.en.md),
   [Call tunnel](docs/hiddify/features/protocols/call.en.md),
   [Tunnel](docs/hiddify/features/protocols/tunnel.en.md),
   [Bond](docs/hiddify/features/protocols/bond.en.md).
@@ -93,7 +97,7 @@ its changes small and close to upstream so it can follow every sing-box release.
   [URL test additions](docs/hiddify/features/groups/urltest.en.md) (more test URLs, failover mode,
   dial penalties),
   [monitoring](docs/hiddify/features/groups/monitoring.en.md) with a connection status for every
-  outbound, [lazy outbounds and keep top](docs/hiddify/features/groups/keep-top.en.md) (only the
+  outbound and optional isolation of failure checks, [lazy outbounds and keep top](docs/hiddify/features/groups/keep-top.en.md) (only the
   fastest few proxies of a large profile exist and are tested),
   [unified delay](docs/hiddify/features/groups/unified-delay.en.md).
 - [Proxy security](docs/hiddify/features/proxy-security.en.md): every outbound and endpoint is
@@ -115,6 +119,8 @@ its changes small and close to upstream so it can follow every sing-box release.
 - [Sleep, wake and Wi-Fi rules](docs/hiddify/features/sleep-wake-wifi.en.md): on desktop Linux the
   network is paused and reset around a sleep, from logind's signal, and a Wi-Fi rule added by hot
   reload starts the Wi-Fi monitor.
+- [Live users](docs/hiddify/features/live-users.en.md): a hot reload adds and removes the users of a
+  running server, WireGuard peers too, without disconnecting anybody else.
 - [Log rotation](docs/hiddify/features/log-rotation.en.md): each run writes its own log file, the last
   ones are kept zipped, and all of them together stay under one size.
 
@@ -166,7 +172,6 @@ Besides sing-box, this fork takes work from other forks and projects. Thank you 
 - [shtorm-7/sing-box-extended](https://github.com/shtorm-7/sing-box-extended): the base of this
   fork, with AmneziaWG, WARP, tunneling, Mieru, XHTTP, SDNS, unified delay, mKCP, Sudoku, Bond, the
   call tunnel and the fallback group, and its forks of
-  [connect-ip-go](https://github.com/shtorm-7/connect-ip-go),
   [sing-dns](https://github.com/shtorm-7/sing-dns) and
   [dnscrypt](https://github.com/shtorm-7/dnscrypt).
 - [Leadaxe/sing-box-lx](https://github.com/Leadaxe/sing-box-lx): many fixes and specs, the
@@ -218,11 +223,11 @@ Besides sing-box, this fork takes work from other forks and projects. Thank you 
 - [masterking32/MasterDnsVPN](https://github.com/masterking32/MasterDnsVPN): MasterDNS.
 - [getlantern/soar](https://github.com/getlantern/soar): Soar.
 - [kianmhz/GooseRelayVPN](https://github.com/kianmhz/GooseRelayVPN): GooseRelay.
-- [GFW-knocker](https://github.com/GFW-knocker): the WireGuard noise packets.
+- [GFW-knocker](https://github.com/GFW-knocker): the WireGuard noise packets, the `ghost` and `tcp-reset` finalmasks, the packets of the `noise` one, WireGuard port rotation, and MASQUE with a browser fingerprint and a server for clients with a key.
 - [XTLS/Xray-core](https://github.com/XTLS/Xray-core): XHTTP, mKCP, XDRIVE, finalmask, VLESS
   encryption and REALITY, which the matching features here follow and are tested against.
 - [patterniha/Xray-core](https://github.com/patterniha/xray-core): the `merge` finalmask and the
-  `oob` dial mode.
+  `oob` and `Decoy222` dial modes.
 - [PoriyaVali/mirage](https://github.com/PoriyaVali/mirage): the `mirage` finalmask (MIT).
 
 ## License

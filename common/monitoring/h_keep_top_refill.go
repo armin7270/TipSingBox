@@ -51,8 +51,7 @@ func (p *topPing) failedOnce() bool {
 
 // keepTopOnceMoreLocked asks for one more test of a kept outbound whose test failed, when that
 // failure does not count yet.
-func (m *OutboundMonitoring) keepTopOnceMoreLocked(tag string, ping *topPing) {
-	k := &m.keepTop
+func (m *OutboundMonitoring) keepTopOnceMoreLocked(k *keepTopState, tag string, ping *topPing) {
 	if _, kept := k.kept[tag]; !kept || k.picking || !ping.failedOnce() {
 		return
 	}
@@ -64,9 +63,8 @@ func (m *OutboundMonitoring) keepTopOnceMoreLocked(tag string, ping *topPing) {
 }
 
 // keepTopRoomLocked is how many more outbounds may be kept beside the ones that are, and the
-// ones at rest that may take those places: not the ones of another country.
-func (m *OutboundMonitoring) keepTopRoomLocked() (room int, resting []string) {
-	k := &m.keepTop
+// ones at rest that may take those places: not the ones of a place that is left out (topPlaces).
+func (m *OutboundMonitoring) keepTopRoomLocked(k *keepTopState) (room int, resting []string) {
 	if !k.on || k.picking || k.kept == nil {
 		return 0, nil
 	}
@@ -79,22 +77,16 @@ func (m *OutboundMonitoring) keepTopRoomLocked() (room int, resting []string) {
 	if room <= 0 {
 		return 0, nil
 	}
+	now := time.Now()
 	for _, tag := range k.tags {
 		if _, is := k.kept[tag]; is {
 			continue
 		}
-		if !outsideCountries(k.countries, k.countryLocked(tag), false) {
+		if !k.places.leavesOut(tag, k.pings[tag], false, now) {
 			resting = append(resting, tag)
 		}
 	}
 	return room, resting
-}
-
-func (k *keepTopState) countryLocked(tag string) string {
-	if ping := k.pings[tag]; ping != nil && ping.Country != "" {
-		return ping.Country
-	}
-	return proxyCountry(tag, nil)
 }
 
 // keepTopRefreshDefault is keep_top.refresh when it is not set.
@@ -113,12 +105,11 @@ func keepTopRefresh(options *option.KeepTopOptions) time.Duration {
 	}
 }
 
-// keepTopBackLocked are the outbounds at rest that answered a test in the last recentResult, the
-// fastest first: as many as there are places for, and with a count the ones faster than the
+// keepTopBackLocked are the outbounds at rest that answered a test in the last recentResult, or
+// answered in this pick and whose place was learned then (keepTopPlaceLearned), the fastest first: as many as there are places for, and with a count the ones faster than the
 // slowest kept one, which then rests (trimKept keeps the count fastest).
-func (m *OutboundMonitoring) keepTopBackLocked(now time.Time) []string {
-	k := &m.keepTop
-	room, resting := m.keepTopRoomLocked()
+func (m *OutboundMonitoring) keepTopBackLocked(k *keepTopState, now time.Time) []string {
+	room, resting := m.keepTopRoomLocked(k)
 	slowest := int32(0)
 	if room <= 0 && k.on && !k.picking && k.kept != nil && !k.options.Answering {
 		// every place is taken: one that answers faster than the slowest kept one takes its place
@@ -136,7 +127,7 @@ func (m *OutboundMonitoring) keepTopBackLocked(now time.Time) []string {
 		if slowest > 0 {
 			room = k.count
 			for _, tag := range k.tags {
-				if _, is := k.kept[tag]; !is && !outsideCountries(k.countries, k.countryLocked(tag), false) {
+				if _, is := k.kept[tag]; !is && !k.places.leavesOut(tag, k.pings[tag], false, now) {
 					resting = append(resting, tag)
 				}
 			}
@@ -145,13 +136,17 @@ func (m *OutboundMonitoring) keepTopBackLocked(now time.Time) []string {
 	var back []string
 	for _, tag := range resting {
 		ping := k.pings[tag]
-		if ping == nil || ping.pick != k.pick || !pingAlive(ping.Delay) || now.Sub(time.Unix(ping.Time, 0)) >= recentResult {
+		if ping == nil || ping.pick != k.pick || !pingAlive(ping.Delay) {
+			continue
+		}
+		// one whose place was learned just now could not be used before, however long that took
+		if now.Sub(time.Unix(ping.Time, 0)) >= recentResult && now.Sub(ping.placedAt) >= recentResult {
 			continue
 		}
 		if slowest > 0 && ping.Delay >= slowest {
 			continue
 		}
-		if !outsideCountries(k.countries, k.countryLocked(tag), true) {
+		if !k.places.leavesOut(tag, ping, true, now) {
 			back = append(back, tag)
 		}
 	}
@@ -163,9 +158,8 @@ func (m *OutboundMonitoring) keepTopBackLocked(now time.Time) []string {
 
 // keepTopRecheckLocked sets when the outbounds at rest are tested again, or that they are not,
 // and returns what the timer waits for: at when it is set, else that time.
-func (m *OutboundMonitoring) keepTopRecheckLocked(at time.Time) time.Time {
-	k := &m.keepTop
-	room, resting := m.keepTopRoomLocked()
+func (m *OutboundMonitoring) keepTopRecheckLocked(k *keepTopState, at time.Time) time.Time {
+	room, resting := m.keepTopRoomLocked(k)
 	if room <= 0 || len(resting) == 0 {
 		k.recheckAt = time.Time{}
 		return at

@@ -7,10 +7,10 @@ an English and a Persian version.
 
 ## Features
 
-- [TLS fragment](features/tls-fragment.en.md): split the ClientHello into small pieces with pauses, so DPI cannot read the server name.
+- [TLS fragment](features/tls-fragment.en.md): split the ClientHello into small pieces with pauses, so DPI cannot read the server name; or only up to the end of the name (`sni`), with a limit on the total pause.
 - [TLS tricks](features/tls-tricks.en.md): a mixed-case server name and a padding extension in the ClientHello.
 - [SNI spoof without root](features/sni-spoof-fake-ttl.en.md): the `fake-ttl` spoof method and finalmask mask send a fake ClientHello with a TTL too small to reach the server, on Linux and Android without root.
-- [REALITY in Hiddify](features/reality-hiddify.en.md): the post-quantum key share, the `key_share` option, and fragmentation on REALITY.
+- [REALITY in Hiddify](features/reality-hiddify.en.md): the post-quantum key share, the `key_share` option, ML-DSA-65 signatures, and fragmentation on REALITY.
 - [PROXY protocol](features/proxy-protocol.en.md): inbounds read the PROXY protocol header and the direct outbound sends it.
 - [Background clock](features/background-clock.en.md): a wrong device clock is corrected from a time server without holding up the start, and the correction is remembered for the next run.
 - [Adaptive processors](features/adaptive-processors.en.md): the core runs on one Go processor while it has little to do and takes more under load, which halves the CPU a QUIC, WireGuard or OpenVPN tunnel uses on macOS.
@@ -24,40 +24,47 @@ an English and a Persian version.
 - [Route probe](features/route-probe.en.md): the router tells which rule and outbound a connection would get, and a DNS trace which DNS rules and servers were used, without opening it.
 - [Sleep, wake and Wi-Fi rules](features/sleep-wake-wifi.en.md): on desktop Linux the network is paused and reset around a sleep from logind's signal, as on Windows, and a Wi-Fi rule added by hot reload starts the Wi-Fi monitor.
 - [Log rotation](features/log-rotation.en.md): each run writes its own log file, the last ones are kept zipped, and all of them together stay under `output_max_size`.
+- [Half-closed connections](features/half-closed-connections.en.md): a connection with one side finished and no data for 2 minutes is closed.
+- [Refused QUIC](features/refused-quic.en.md): a QUIC site refused by a rule stays refused when the browser repeats the connection.
+- [Live users](features/live-users.en.md): a hot reload that changes only the users of a server, or the peers of a WireGuard one, adds and removes them without disconnecting anybody else.
 
 ## Protocols
 
 - [WARP](features/protocols/warp.en.md): Cloudflare WARP over WireGuard, AmneziaWG or MASQUE, with free account registration, noise packets and an endpoint scanner that fails over per network.
 - [WARP scanner and noise](features/protocols/warp-scanner.en.md): how the endpoint scanner, the noise modes and presets (DNS, QUIC, SIP, random), the noise search and auto mode find a way through.
-- [WARP over MASQUE](features/protocols/warp-masque.en.md): the standalone `masque` outbound for WARP over HTTP/3, HTTP/2 or both, with a device enrolled elsewhere; to register one, use the `warp` endpoint with `mode` `masque`; for a self-hosted MASQUE server, use upstream `masque-client`.
+- [WARP over MASQUE](features/protocols/warp-masque.en.md): the standalone `masque` outbound for WARP over HTTP/3, HTTP/2 or both, with a device enrolled elsewhere; to register one, use the `warp` endpoint with `mode` `masque`; for a self-hosted MASQUE server, use upstream `masque-client`, or a `masque-server` whose users have a key.
 - [AmneziaWG](features/protocols/amneziawg.en.md): WireGuard with junk packets, padded handshakes and custom message types that defeat WireGuard fingerprinting.
-- [WireGuard: Hiddify additions](features/protocols/wireguard-hiddify.en.md): noise packets before handshakes, per-peer user names, socket recovery and UDP fragmentation on by default.
+- [WireGuard: Hiddify additions](features/protocols/wireguard-hiddify.en.md): noise packets before handshakes, per-peer user names, socket recovery, port rotation and UDP fragmentation on by default.
 - [WireGuard outbound (legacy format)](features/protocols/wireguard-legacy.en.md): the old WireGuard outbound that upstream removed, kept so old configs still load.
 - [VLESS encryption](features/protocols/vless-encryption.en.md): Xray's post-quantum VLESS encryption, with Vision over it even without TLS.
 - [Sudoku](features/protocols/sudoku.en.md): an encrypted TCP proxy that sends its bytes as sudoku clues, so traffic looks like text or has low randomness, with optional HTTP tunnels (build tag `with_sudoku`).
 - [Mieru](features/protocols/mieru.en.md): a fully encrypted, padded proxy over TCP or UDP port ranges with no fixed pattern.
+- [Tailscale](features/protocols/tailscale.en.md): a failed start stops only the Tailscale endpoint, a corrupt state file is set aside, and the control connection uses port 443.
 - [Juicity](features/protocols/juicity.en.md): the QUIC proxy of dae, with TUIC-style authentication and UDP in reliable streams or, with `underlay`, as datagrams beside QUIC, as an outbound and an inbound that work with the reference server and client.
 - [ShadowQUIC](features/protocols/shadowquic.en.md): a QUIC proxy whose JLS handshake passes for a real web site and authenticates by password, with no certificate; an outbound that reads `sq://` links, and an inbound that imitates any HTTP/3 site.
 - [TrustTunnel](features/protocols/trusttunnel.en.md): proxy traffic as HTTP CONNECT streams over HTTP/2 or HTTP/3.
 - [SSH](features/protocols/ssh.en.md): an SSH server inbound for port forwarding, plus UDP over TCP and a background connection for the SSH outbound.
-- [SSTP](features/protocols/sstp.en.md): the SSTP client endpoint (VPN inside HTTPS) from upstream, built in with `with_sstp`, with `sstp://` links in hiddify-core.
+- [OpenConnect](features/protocols/openconnect.en.md): the client of Cisco AnyConnect, ocserv, GlobalProtect, Fortinet, F5, Pulse and Juniper servers from upstream, which says why it cannot sign in, with `openconnect://` links in hiddify-core
+- [SSTP](features/protocols/sstp.en.md): the SSTP client endpoint (VPN inside HTTPS) from upstream, built in with `with_sstp`, with `sstp://` links in hiddify-core; a custom `path` and a server without TLS for use behind an HTTPS proxy.
 - [Psiphon](features/protocols/psiphon.en.md): connect through the Psiphon network with no server of your own, pick the exit country, and front through the CDN edges a scanner finds on your network.
 - [DNSTT](features/protocols/dnstt.en.md): carry traffic inside DNS queries through public resolvers, which it finds by itself.
 - [MasterDNS](features/protocols/masterdns.en.md): the MasterDnsVPN tunnel over public resolvers, with a small header, packet duplication over several resolvers and MTU tests; the server connects to the destination itself.
 - [Soar](features/protocols/soar.en.md): Lantern's DNS tunnel, every resolver a path of its own with fast loss recovery and resolver discovery, through the smart pool by default; `soar://` links.
 - [GooseRelay](features/protocols/gooserelay.en.md): send traffic through Google Apps Script to your own server, so the network sees only HTTPS to Google.
-- [Call tunnel](features/protocols/call.en.md): carry proxy traffic inside a video call on VK, Telemost, Dion, WB Stream or Bitrix24, so it looks like a call to an allowed domestic service; not tested end to end (build tag `with_call`).
+- [Hysteria2 as a WebRTC call](features/protocols/hysteria2-webrtc.en.md): the obfs and finalmask `webrtc` makes the UDP flow look like a browser's video call, for servers of mihomo and Aetheria too.
+- [Call tunnel](features/protocols/call.en.md): carry proxy traffic inside a video call on VK, Blink, Telemost, Dion, WB Stream or Bitrix24, so it looks like a call to an allowed domestic service; not tested end to end (build tag `with_call`).
 - [Tunnel](features/protocols/tunnel.en.md): a reverse tunnel that reaches machines behind NAT through a public server.
 - [Bond](features/protocols/bond.en.md): split each connection over several outbounds at once and join it on the server, to add up throttled connections (build tag `with_bond`).
 
 ## Transports
 
-- [XHTTP](features/transports/xhttp.en.md): Xray's XHTTP transport with its modes, padding, placements, XMUX and split download.
+- [XHTTP](features/transports/xhttp.en.md): Xray's XHTTP transport with its modes, padding, placements, XMUX, split download and the HTTP/2 of Chrome.
 - [mKCP](features/transports/kcp.en.md): Xray 26's mKCP over UDP for lossy or TCP-throttled networks, hidden by finalmask UDP masks (build tag `with_kcp`).
-- [XDRIVE](features/transports/xdrive.en.md): Xray's storage transport, a VLESS connection carried in files on Google Drive, S3 or another storage service, so the client never contacts the server (build tag `with_xdrive`).
+- [XDRIVE](features/transports/xdrive.en.md): Xray's storage transport, a VLESS connection carried in files on Google Drive, S3, a database or another storage service, so the client never contacts the server (build tag `with_xdrive`).
 - [Raw transport](features/transports/raw.en.md): the `raw` transport, so configs converted from Xray load.
 - [Custom gRPC paths](features/transports/grpc-custom-path.en.md): Xray-style multi-segment gRPC paths in `service_name`.
-- [finalmask](features/transports/finalmask.en.md): Xray's finalmask masks (fragment, noise, header-custom, xdns over UDP, TCP or DoH, udphop, merge, oob and more) on every connection an outbound dials.
+- [finalmask](features/transports/finalmask.en.md): Xray's finalmask masks (fragment, noise, header-custom, tsudoku, xdns over UDP, TCP or DoH, udphop, merge, oob, decoy222, ghost, tcp-reset and more) on every connection an outbound dials.
+- [mend](features/transports/mend.en.md): repairs the packets a bad line loses, for any proxy, with one setting on both ends; also carries proxies over TCP on UDP (draft, off by default).
 - [Shadowsocks simple-obfs server](features/transports/shadowsocks-obfs.en.md): a simple-obfs server on Shadowsocks inbounds, with a decoy when obfs or login fails.
 - [rmux](features/transports/rmux.en.md): one more multiplex protocol for many connections in one, next to smux, yamux and h2mux.
 - [Multiplex: Hiddify additions](features/transports/multiplex-hiddify.en.md): yamux streams let their window grow to 1 MB, so a fast download through one stream is not stopped every 256 KB.
@@ -76,7 +83,7 @@ an English and a Persian version.
 - [Balancer](features/groups/balancer.en.md): spread connections over members by round robin, lowest delay, consistent hashing, sticky sessions or a sticky pool.
 - [Fallback](features/groups/fallback.en.md): try members in order and skip one that failed for a while.
 - [URL test: Hiddify additions](features/groups/urltest.en.md): more test URLs, a `failover` mode, and a move to another member on the first failed connection.
-- [Monitoring](features/groups/monitoring.en.md): background tests of every outbound for delay and exit IP, which feed the groups.
+- [Monitoring](features/groups/monitoring.en.md): background tests of every outbound for delay and exit IP, which feed the groups. Set `failure_check.disable_comparison` to skip new cross-outbound failure comparisons.
 - [Lazy outbounds and keep top](features/groups/keep-top.en.md): outbounds created when first used and closed when idle, and only the fastest few of them in use, found a few at a time, so a profile of hundreds of proxies fits in the memory of a phone.
 - [Unified delay](features/groups/unified-delay.en.md): URL tests time one HTTP round trip on an open connection, so delays compare across protocols.
 
@@ -94,7 +101,7 @@ Hiddify's features build on these projects. Each feature page names what it take
 - [reF1nd/sing-box](https://github.com/reF1nd/sing-box): DNS group, WireGuard recovery and other fixes.
 - [kyochikuto/sing-box-plus](https://github.com/kyochikuto/sing-box-plus): the WARP scanner's WireGuard probe.
 - [XTLS/Xray-core](https://github.com/XTLS/Xray-core): XHTTP, mKCP, XDRIVE, finalmask, VLESS encryption.
-- [patterniha/Xray-core](https://github.com/patterniha/Xray-core): the `merge` and `oob` masks.
+- [patterniha/Xray-core](https://github.com/patterniha/Xray-core): the `merge`, `oob` and `decoy222` masks.
 - [PoriyaVali/mirage](https://github.com/PoriyaVali/mirage): the `mirage` mask.
 - [amnezia-vpn/amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go): AmneziaWG.
 - [enfein/mieru](https://github.com/enfein/mieru): Mieru.
@@ -123,10 +130,10 @@ Hiddify's features build on these projects. Each feature page names what it take
 - [patterniha/MITM-DomainFronting](https://github.com/patterniha/MITM-DomainFronting): server names in the CDN edge lists.
 - [Psiphon-Labs/psiphon-tls](https://github.com/Psiphon-Labs/psiphon-tls) and [Psiphon-Labs/quic-go](https://github.com/Psiphon-Labs/quic-go): Psiphon's TLS and QUIC.
 - [Diniboy1123/usque](https://github.com/Diniboy1123/usque): WARP over MASQUE.
-- [shtorm-7/connect-ip-go](https://github.com/shtorm-7/connect-ip-go), [shtorm-7/sing-dns](https://github.com/shtorm-7/sing-dns) and [shtorm-7/dnscrypt](https://github.com/shtorm-7/dnscrypt): the forks sing-box-extended uses.
+- [shtorm-7/sing-dns](https://github.com/shtorm-7/sing-dns) and [shtorm-7/dnscrypt](https://github.com/shtorm-7/dnscrypt): the forks sing-box-extended uses.
 - [starifly/sing-vmess](https://github.com/starifly/sing-vmess): VLESS encryption.
 - [refraction-networking/utls](https://github.com/refraction-networking/utls) and [metacubex/utls](https://github.com/metacubex/utls): TLS fingerprints.
-- [GFW-knocker](https://github.com/GFW-knocker): the WireGuard noise packets.
+- [GFW-knocker](https://github.com/GFW-knocker): the WireGuard noise packets, the `ghost` and `tcp-reset` finalmasks, the packets of the `noise` one, WireGuard port rotation, and MASQUE with a browser fingerprint and a server for clients with a key.
 - [cretz/bine](https://github.com/cretz/bine): the embedded Tor.
 - [xtaci/kcp-go](https://github.com/xtaci/kcp-go): mKCP.
 - [Pion](https://github.com/pion): WebRTC for the call tunnel.

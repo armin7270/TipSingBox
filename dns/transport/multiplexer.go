@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/dns"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	mDNS "github.com/miekg/dns"
@@ -25,7 +26,7 @@ const (
 	reuseProbeRetryInterval = time.Minute
 	reuseDemoteFailureLimit = 3
 
-	defaultTCPKeepaliveTimeout = 10 * time.Second
+	defaultTCPKeepaliveTimeout = 60 * time.Second //H: of a server that names none; upstream had 10 s, then no limit; see TestH_SharedConnectionIdleLimit
 
 	reuseProbeQueryIdA uint16 = 1
 	reuseProbeQueryIdB uint16 = 2
@@ -57,6 +58,7 @@ type queryMultiplexer struct {
 	reuseState     atomic.Int32
 	demoteFailures atomic.Int32
 	keepIdle       atomic.Bool
+	singles        atomic.Int32 //H: queries on a connection of their own, see exchangeSingleThenProbe
 
 	probeAccess   sync.Mutex
 	probeEpoch    uint32
@@ -206,8 +208,7 @@ func (m *queryMultiplexer) ExchangeAsync(ctx context.Context, message *mDNS.Msg,
 
 func (m *queryMultiplexer) dispatch(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error), retryReadError bool) {
 	if m.options.probeReuse && m.reuseState.Load() != reuseStateSupported {
-		m.maybeStartProbe(ctx, message)
-		go m.exchangeSingle(ctx, message, callback)
+		go m.exchangeSingleThenProbe(ctx, message, callback) //H: the probe is not dialed beside the query
 		return
 	}
 	go m.exchangeAsync(ctx, message, callback, retryReadError)
@@ -224,7 +225,7 @@ func (m *queryMultiplexer) readSingle(conn net.Conn) (*mDNS.Msg, error) {
 	if m.options.readNext != nil {
 		message, err := m.options.readNext(conn)
 		if err == nil && m.options.tcpKeepalive && message != nil && message.Response {
-			stripEDNS0TCPKeepalive(message)
+			dns.StripTCPKeepalive(message)
 		}
 		return message, err
 	}
@@ -238,7 +239,7 @@ func (m *queryMultiplexer) writePooled(conn net.Conn, message *mDNS.Msg, queryId
 		}
 		exMessage := message.Copy()
 		if !exMessage.Response {
-			setEDNS0TCPKeepalive(exMessage)
+			dns.SetTCPKeepalive(exMessage, 0)
 		}
 		return m.options.write(conn, exMessage, queryId)
 	}
@@ -474,8 +475,8 @@ func (m *queryMultiplexer) dialConn(ctx context.Context) (*multiplexConn, error)
 	if err != nil {
 		return nil, err
 	}
-	mConn := &multiplexConn{Conn: conn}
-	if m.options.tcpKeepalive {
+	mConn := &multiplexConn{Conn: conn} //H
+	if m.options.tcpKeepalive {         //H
 		mConn.keepaliveTimeout.Store(int64(defaultTCPKeepaliveTimeout))
 		mConn.expiresAt.Store(monotonicNow() + int64(defaultTCPKeepaliveTimeout))
 	}

@@ -4,18 +4,98 @@ What hiddify-app and hiddify-core need to change or know because of the v5 work 
 hiddify-sing-box. Each item says what changed in the core, and what the app or hiddify-core should
 do about it. Items marked **Required** break or misbehave until they are handled.
 
+## Tor
+
+- **Tor starts in the background.** The service starts without waiting for the `tor` program, and Tor failing (no such program, an option it refuses) no longer fails the start: the outbound's status is `connecting` or `reconnecting` until Tor is connected to its network, with the reason of the last failure, then `ready`; `failed` only for an option Tor refuses. hiddify-core and the app should read it there. See the [fix](bugfix/v5.en.md).
+
+## DNS
+
+- **`last_resort` of a DNS group.** hiddify-core puts the system resolver there, at the end of the direct group: it is asked after
+  every other server, and its answers are asked for again after 5 minutes, in the background. Nothing to do in the app. See [DNS group](features/dns/dns-group.en.md).
+- **A DNS tunnel in the profile (hiddify-app#3136).** A Soar server reaches only ports 80 and 443 by default, and such a tunnel is too
+  slow to try several servers. With one in the profile (`C.IsDNSTunnel`) hiddify-core puts the DoH servers of the remote group right
+  behind the user's own server. Nothing to do in the app. See [DNS group](features/dns/dns-group.en.md).
+
+## DNS tunnels
+
+- **The smart pool is on by default for DNSTT and MasterDNS too.** Links: `smart_pool=0` turns it off (ray2sing writes the block with the pool off), and a masterdns link takes `name_encoding=base32`, for lines that filter names with digits; the server has to be ours. See [MasterDNS](features/protocols/masterdns.en.md) and [DNSTT](features/protocols/dnstt.en.md).
+
+## OpenConnect
+
+- **Required: a fork of sing-openconnect (hiddify-app#3175).** `replace/sing-openconnect` (fork `github.com/hiddify/sing-openconnect`,
+  branch `hiddify`) sends the camouflage secret of an ocserv. hiddify-core's and ray2sing's `go.mod` need
+  `replace github.com/sagernet/sing-openconnect => ./hiddify-sing-box/replace/sing-openconnect` (`../` in ray2sing), or the core does not compile.
+- **`camouflage_secret`** is a sensitive field: an app before it cannot open a protected profile that has it, and asks to be updated. Links
+  have it as `secret=`, and `base_mtu` as `bmtu=`. See [OpenConnect](features/protocols/openconnect.en.md).
+- **It says why it cannot sign in (hiddify-app#3102).** `openconnect` reports `StatusError` in the words of the OpenVPN client, so the app's
+  prompt works for it: `authentication failed: ...` asks for the user name and password, `authentication failed: dynamic challenge
+  required: ...` is something they do not answer (show it). `peer-fingerprint AB:CD:...` is the SHA-256 of the **public key** here, unlike
+  OpenVPN and SSTP: the app must label it so, and pins it as `tls.peer_fingerprint: "sha256:<hex>"`. See
+  [OpenConnect](features/protocols/openconnect.en.md).
+- **A one-time code can be answered (hiddify-app#3119).** `adapter.PendingAuthChallenge(outbound)` is the form the server waits with, also
+  for a lazy endpoint and for OpenVPN; `adapter.SubscribeAuthChallenge` tells when it changes; `adapter.HoldAuthEndpoint` gives the
+  endpoint to answer with `CompleteAuthChallenge`. hiddify-core sends it to the app as `OutboundInfo.auth_challenge`, answered by the
+  `AnswerAuthChallenge` RPC; a VPN that the proxy in use goes through is in `OutboundGroupList.detours` of the main list. While the error is a refused user name and password, ask for those instead.
+- A challenge with a `Browser` (single sign-on) is a page to show the user: `AuthChallenge.browser`, answered with `AuthBrowserResult`. The page
+  must not go into the VPN that waits for it: load it through the HTTP proxy of the `SignInProxy` RPC, open while the call is.
+
 ## Clock
 
 - **`ntp.background` (hiddify-app#3013).** The time server is asked after the start, and the correction is kept in the cache file. hiddify-core sets it with `ntp.fallback_servers`. A new correction needs no reload or restart: the outbounds are tested again. The app has nothing to do. See [Background clock](features/background-clock.en.md).
 
+## TLS fragment
+
+- **`tls_fragment` method `sni` and the finalmask `sni-fragment` (hiddify-core#304).** The ClientHello is cut only up to the end of
+  the server name, with at most `max_delay` ms of pauses together. hiddify-core sends it for `fragment-packets: "sni"`, with
+  `fragment-max-delay` (ms, 0 is 150), and leaves the user's fragment out for a proxy whose link has the mask. The app can offer
+  `sni` in its fragment packets setting; it does not yet. See [TLS fragment](features/tls-fragment.en.md).
+
+## UDP noise
+
+- **finalmask `noise` with `gen` and `count` (hiddify-core#317).** They make the start of a UDP flow look like a call or QUIC, as in GFW-knocker's
+  Xray-core. ray2sing writes the mask for `wnoise=rtp` and `wnoise=srtp` of a `wireguard://` link. The app needs no change.
+  See [finalmask](features/transports/finalmask.en.md).
+- **WireGuard `port_rotation` (hiddify-core#317).** Off unless a link has `wrotation=` or an imported Xray config sets it. The app needs no
+  change. See [WireGuard](features/protocols/wireguard-hiddify.en.md).
+
 ## SNI spoof
+
+- **finalmask `ghost` and `tcp-reset` (hiddify-core#316).** GFW-knocker's `tlsSettings.sniSpoof` and `sockopt.tcpReset` of an Xray config are
+  these masks (hiddify-core writes them into the link's `fm=`). `ghost` needs the ClientHello in one piece, so hiddify-core leaves its TLS
+  fragment out of such a proxy. With `tcp-reset` a connection takes one to four seconds to open, so a test that opens one is slow and may time out.
+  On Windows `tcp-reset` needs the user to install
+  Npcap; the app can say so. See [finalmask](features/transports/finalmask.en.md).
+
+- **finalmask `decoy222`.** patterniha's `dialMode=Decoy222.<mode>` of a link is this mask (ray2sing writes it). It needs the
+  ClientHello in one piece, so hiddify-core leaves the user's TLS fragment out for such a proxy. The app has nothing to do.
+  See [finalmask](features/transports/finalmask.en.md).
 
 - **fake-ttl spoof method (hiddify-core#257).** `tls.spoof_method` (and the route option `tls_spoof_method`) takes `fake-ttl`: the fake ClientHello is sent with a small TTL (`tls.spoof_ttl` / `tls_spoof_ttl`, default 8) and the kernel retransmits the real bytes in its place. It needs no root, but only Linux and Android have it: `tlsspoof.MethodSupported(method)` says whether this system can send a method, and `tlsspoof.MethodNeedsPrivilege(method)` whether it needs administrator/root rights. hiddify-core should offer the spoof on Android with `fake-ttl`, and ask for admin rights only for the other methods. `spoof_ttl` with another method fails the config. The finalmask TCP mask `fake-ttl` does the same on any TCP outbound. See [SNI spoof without root](features/sni-spoof-fake-ttl.en.md).
 
 ## Build
 
+- **sing-box v1.15.0-beta.6.** Merged with v1.15.0-beta.4 as the merge base. What hiddify-core and the app must change:
+  - **Required:** WireGuard and Tailscale are sing-box's own modules now, `sing-wireguard` and `sing-tailscale`. `replace/wireguard-go`
+    and `replace/tailscale` are gone; the forks `replace/sing-wireguard` and `replace/sing-tailscale` (`github.com/hiddify/`, branch `main`)
+    are new. The first holds the noise options: `github.com/sagernet/wireguard-go/hiddify` is `github.com/sagernet/sing-wireguard/hiddify`. In the `go.mod` of hiddify-core and
+    ray2sing, `replace` lines for `sing-wireguard` and `sing-tailscale` take the place of the two old ones. The `sing-tailscale` fork has no
+    change of its own yet.
+  - **Required:** outbound references are `option.OutboundReference`, not strings: `detour`, `final`, a rule's `outbound`,
+    `download_detour`, and `outbounds` and `default` of a selector or URL test. In JSON a plain tag is written and read as before.
+    `option.OutboundReferences(tags...)` and `option.OutboundTags(references)` convert lists. Code that renames a tag should set only `.Tag`:
+    the rest are the parameters of the reference.
+  - A config with a reference that has parameters (a WireGuard `peer`, a Tailscale `exit_node`) is not hot reloaded:
+    `HotReload` says so, and the core has to be started again.
+  - `capsule_include_context_id` of `masque-client` is `disable_capsule_context_id` now, with the opposite meaning. The old name is still
+    read. With `"protocol": "cf-connect-ip"` (WARP) the context ID is left out by default: WARP over HTTP/2 carries nothing with it. The
+    `warp` endpoint and the `masque` outbound do this by themselves and have no such option.
+  - Tailcat's `derp_servers` objects with `host`, `ipv4`, `ipv6`, `derp_port` and `cert_name` are still read, next to the new `server` and `tls`
+    fields.
+  - The `ts_omit_*` build tags have no effect any more.
+  - The core can report goroutines that stay after a stop (libbox `NewLeakReporter`), in `crash_reports` as `leak.txt`. Like the
+    other reports it has no configuration in it.
 - **Submodules.** The core now uses six forks under `replace/`, each a git submodule on its own
-  branch: `wireguard-go` (v5), `sing-tun` (dev), `gvisor` (go), `amneziawg-go` (v5), `sing-mux`
+  branch: `sing-wireguard` (main), `sing-tun` (dev), `gvisor` (go), `amneziawg-go` (v5), `sing-mux`
   (v5), plus the existing ones. `go.mod` and `test/go.mod` point at them with `replace`.
   **Required:** hiddify-core and every CI or gomobile build must check out submodules recursively
   (`git submodule update --init --recursive`), or the build fails on missing modules.
@@ -31,6 +111,13 @@ do about it. Items marked **Required** break or misbehave until they are handled
   like the other forks. An OpenVPN server's client is counted as its auth-user-pass user name (upstream's `AuthenticatedUsername`;
   the certificate common name fallback of earlier Hiddify builds is gone); a panel that gives users one shared client certificate sets
   `duplicate_cn`, or each new client replaces another's session.
+- **sing-sstp fork.** `replace/sing-sstp` (module `github.com/sagernet/sing-sstp`, fork
+  `github.com/hiddify/sing-sstp`, branch `hiddify`) adds the custom `path` and the server without TLS.
+  **Required:** hiddify-core's `go.mod` needs
+  `replace github.com/sagernet/sing-sstp => ./hiddify-sing-box/replace/sing-sstp`, and ray2sing's
+  `replace github.com/sagernet/sing-sstp => ../hiddify-sing-box/replace/sing-sstp`, in the same change
+  that takes this version. Without it a build with `with_sstp` stops with
+  `unknown field Path in struct literal of type "github.com/sagernet/sing-sstp".ClientOptions`.
 - **OpenVPN client status and untrusted certificates.** An `openvpn-client` endpoint whose client
   gave up (refused credentials with `auth-retry none`, an untrusted server certificate) now has the
   failed status and its error as the status error; hiddify-core shows it as the proxy's `error`.
@@ -39,6 +126,9 @@ do about it. Items marked **Required** break or misbehave until they are handled
   lowercase hex digits) and removing `tls.certificate`, as OpenVPN 2.6 pins a server with
   `peer-fingerprint` in place of `--ca`. "peer fingerprint mismatch" in the error means a pinned
   certificate changed.
+- **OpenVPN refused logins.** `auth_refused_grace` of `openvpn-client` (default 150 s, negative turns it off): a refusal
+  of credentials that had a session in this process less than that ago is retried instead of final, as the server may
+  still count that session. hiddify-core sets `explicit_exit_notify` to 1, so the server drops the old one at once.
 - **Build tags.** `with_masque` is now in the core Makefile and in hiddify-core's Makefile
   (hiddify-core commit `6bea470`). Four new features are behind tags that are **off** by default:
   `with_kcp` (mKCP), `with_sudoku` (Sudoku), `with_bond` (Bond) and `with_call` (call tunnel). A
@@ -57,16 +147,29 @@ do about it. Items marked **Required** break or misbehave until they are handled
   `go.mod` and `test/go.mod`. The `firefox` fingerprint is now Firefox 148 and `safari` is
   Safari 26.3; `chrome` (and Xray's `hellochrome_auto`) is Chrome 155, as Xray from v26.11.9,
   which TSPU does not target yet. Nothing to change in configs.
-- **Xray-core v26.11.9.** finalmask, KCP and XDRIVE now use Xray v26.11.9 (`676eaf66f8f0`).
+- **Hysteria2 obfs `webrtc`.** A profile may have `"obfs": {"type": "webrtc"}` now, from a link (`obfs=webrtc`), a Clash config or sing-box JSON. Nothing to
+  set in the app. See [Hysteria2 as a WebRTC call](features/protocols/hysteria2-webrtc.en.md).
+- **Xray-core v26.12.31.** finalmask and XDRIVE now use Xray v26.12.31 (`b1ed35bdafa1`), with libxray v1.261231.0 in
+  hiddify-core. The `replace` for `github.com/xtls/xray-core` in hiddify-core has to name the same commit of `hiddify/xray-core` as this
+  module. New: the finalmask `tsudoku`; XDRIVE's `endpoint`, service `db` and `s3.prefix`. Xray took `sudoku` out, this fork keeps it.
+  Old XDRIVE configs mean the same as before.
+- **XHTTP looks like Firefox or Safari over HTTP/2 when the uTLS fingerprint is theirs.** With nothing to set. A `User-Agent` in `headers`
+  is kept.
+- **Xray-core v26.12.22.** finalmask, KCP and XDRIVE now use Xray v26.12.22 (`cb0b20ee851d`), with
+  libxray v1.261222.0 in hiddify-core. New masks: `turn` and `proxy-protocol`.
+- **XHTTP looks like Chrome over HTTP/2.** Always, with nothing to set. Without a `User-Agent` in
+  `headers`, requests carry all headers of a Chrome `fetch()`. New option `h2_params` (Xray's
+  `h2Params`), which ray2sing reads from a link's `extra`. A window of 6 MB for each stream, as Chrome's,
+  makes one download faster, and takes up to half more memory than the 4 MB before when apps read
+  slowly; not on iOS, where the windows follow what is read.
+- **XDRIVE runs Mux.Cool.** Always, with nothing to set; a VLESS outbound with `flow` over `xdrive` is
+  now a configuration error. Over Google Drive a client and a server from before and after this
+  update do not find each other: update both.
+- **Xray-core v26.11.9.** finalmask, KCP and XDRIVE used Xray v26.11.9 (`676eaf66f8f0`).
   hiddify-core must move `github.com/xtls/libxray` to a release built on the same Xray commit, or
   `./v2/...` stops compiling.
 - **Tailscale.** hiddify-core builds with `with_tailscale` again, with upstream's `ts_omit_*`
-  tags (hiddify-app#2839), after `573719dd5` had left it out. The `tailscale` endpoint compiles
-  against the wireguard-go fork again: `looksLikeInitiationMsg` in the tailscale fork compares the
-  default initiation type, since the fork's `MessageInitiationType` is a `uint32` global that an
-  AWG device with magic headers changes. That global is shared by every WireGuard device of the
-  process, Tailscale's included: an AWG endpoint with `h1`..`h4` beside a WireGuard or Tailscale
-  one changes their message types too (not fixed here). hiddify-core routes the tailnet to the
+  tags (hiddify-app#2839), after `573719dd5` had left it out. hiddify-core routes the tailnet to the
   endpoint instead of offering it as a proxy, unless it has an `exit_node`.
 
 - **sing-box v1.15.0-beta.1.** The fork is now on upstream v1.15.0-beta.1, merged (not rebased)
@@ -140,6 +243,9 @@ do about it. Items marked **Required** break or misbehave until they are handled
 - **tls_fragment in the tls block.** The core now moves a `tls_fragment` written inside an
   outbound's `tls` block to the dialer (unless the dialer has its own). hiddify-core's config
   patching that does the same can stay or be removed.
+- **REALITY and ML-DSA-65.** Outbounds have `tls.reality.mldsa65_verify` (`pqv` in Xray's links), inbounds
+  `tls.reality.mldsa65_seed`. A server's page can say that the camouflage site needs certificates of more
+  than 3500 bytes then.
 - **REALITY and fragmentation.** `tls.fragment` and `tls.record_fragment` now work with REALITY.
   hiddify-core skips fragmentation for REALITY nodes; that skip can be removed. The new
   `tls.reality.key_share` (`""`, `hybrid`, `classical`) is available; `classical` is refused by
@@ -168,6 +274,14 @@ do about it. Items marked **Required** break or misbehave until they are handled
   connections only, so `interrupt_exist_connections: true` no longer cuts calls or downloads on
   every test round. The balancer starts from the cached results, and the first cycle tests the
   cached fastest member first.
+- **Balancer `failover_delay`.** A connection its member did not open within it, or failed to, is
+  opened through the best other member too. Off when unset; hiddify-core sends 4 s, for up to 3
+  members (`failover_members`), and a member that failed 5 connections in a row that others carried
+  (`failover_invalid_after`) is tested in the background with the sites that failed, and left for 10 minutes only if that test fails; its ping still shows as measured. A member
+  that lost 5 of its last 20 connections now and then is left for 10 minutes too, though its ping answers. In the automatic modes
+  hiddify-core keeps at least 3 proxies in use, also with a `keep-top` of 1 or 2. With
+  `site_failures` (hiddify-core: 2), a site that keeps failing through its member goes through another one
+  for `site_retry_after`. Nothing to change in the app.
 - **Balancer `pool` strategy.** `strategy: "pool"` with `pool` and `sticky_hash` gives a fixed
   set of slots with sticky keys that do not move when another member dies (lx's `round_robin`).
   `tolerance` and `tolerance_ratio` let a faster member outside take a slot, as for lowest-delay;
@@ -179,12 +293,12 @@ do about it. Items marked **Required** break or misbehave until they are handled
   tested before the first cycle and again when the selection moves; a test asked for runs at
   once beside the cycle, one attempt with marks (`experimental.monitoring.on_demand_timeouts`,
   2 s, 4 s, 10 s by default): with no answer, the app sees the proxy as being tested at 2 s
-  (`url_test_delay` 0, the untested look) and as unavailable for now at 4 s, then the answer,
+  (`url_test_delay` 0, the untested look) and again at 4 s, then the answer,
   however late; 10 s is the deadline. Both notices come marked `Tentative` in
   `OutboundsHistory("")`: the test still runs, so hiddify-core's connection state treats them as
   pending (WAITING), not as a failed proxy. A proxy is pinged
   once, a failed attempt is not tried again. A tap while the proxy is being tested joins that test instead of a second
-  ping, and a selection measured in the last 15 s is not tested again. A ping cached from the
+  ping, and a selection measured in the last 30 s (`retest_gap`) is not tested again. A ping cached from the
   previous run decides nothing and is not shown: it orders the members until the real pings
   arrive, and the app's proxy list sorts by `sort_delay`, which carries it, while
   `url_test_delay` stays 0 for it. hiddify-core sets the
@@ -207,11 +321,41 @@ do about it. Items marked **Required** break or misbehave until they are handled
   `OomKillerEnabled` and the app's version in `SetupOptions`. `SetMemoryLimit` then keeps the OOM
   killer's limit (40 MB of 50). `oom_reports/` go in the diagnostics zip. In low-memory builds
   (iOS) a busy relayed connection no longer switches to batches of 64 KB buffers, and an idle one
-  holds none.
+  holds none. The OOM killer looks at the memory every 10 s while there is enough, and at once when dynbuf, which
+  reads it while data moves, or a warning of iOS finds it nearly full. From 40 MB on it looks ten times a second while the
+  memory grows and twice a second while it does not. The Go runtime always has 2 MB of room for garbage there, so the
+  process may hold up to 47.5 MB.
+- **HTTP/2 receive windows on iOS and on devices with up to 512 MB of memory (routers, containers).** They
+  follow what is read and the OOM killer's memory pressure (`hiddify/h2window`), also gRPC's. Nothing to set.
+- **Paused downloads are closed when they hold up the others.** On iOS and on devices with up to 512 MB, the windows of
+  QUIC protocols, yamux and WireGuard follow what is read too. A stream nobody reads is closed after 1 s when the memory is
+  short, or 5 s when it only holds up the others (smux: on every device). The app sees a closed connection, and players
+  open a new one. Nothing to set.
+- **Uploads over QUIC follow the memory.** On the same devices, what a QUIC client sent and the server did not acknowledge yet has a
+  window in dynbuf (`hiddify/quicsend`): from 512 KB, twice as large as long as that makes the upload faster, up to 8 MB. So a
+  Hysteria2 `up_mbps` far above what the line takes no longer fills the memory. ShadowQUIC, Naive and Psiphon have a QUIC of
+  their own and are not changed. Nothing to set.
+- **Buffers follow the free memory.** Buffers that use [dynbuf](https://github.com/hiddify/dynbuf) start at 256 KB, or at 64 KB when many
+  share the memory, double while they hold a connection back, are halved on a slow network, and share half of the
+  memory that is free (64 MB at most). When they pass that by a quarter, all are halved; with almost none free
+  (5 MB, or a tenth of the process's limit when that is less) all go back to 64 KB. With an `oom-killer` service
+  that has a `memory_limit`, that limit counts, or Go's own when it is lower, without the garbage; up to a third of
+  it is theirs while the rest leaves enough. Without one, the free memory of the system or container does. Nothing
+  to set; a new buffer needs only `dynbuf.Shared.NewSize`.
+- **Stalled connections under memory pressure.** In low-memory builds the OOM killer closes the
+  connections whose app takes nothing (a paused video) before it resets the network. The
+  `oom-killer` service option `stalled_timeout` (10s) says after how long; negative turns it off.
 - **A new log level is hot reloaded.** A config that changes only `log.level` now hot reloads
   (`HotReloadResult.LogLevel`): Report a problem's verbose level, its end, or a level picked on
   the logs page no longer restart the core and the VPN. The rest of `log` (output, timestamp,
   disabled) still needs a restart.
+- **Users are hot reloaded without cutting the others.** A config that changes only the `users` of an
+  inbound or of an `openvpn-server`, or the `peers` of a `wireguard` or `awg` server, keeps it running
+  (`HotReloadResult.Users`; before, it was in `Inbounds.Replaced` or `Outbounds.Replaced`). For
+  a server: send the whole config again with `HotReload`, or `SIGHUP` to `srun`, and set
+  `experimental.v2ray_api.stats.all_users`, as a changed `stats.users` still needs a restart. Which
+  protocols can and which are replaced: [Live users](features/live-users.en.md). Clients need
+  nothing.
 - **Log lines with their level, at every level.** A `daemon.PlatformHandler` that also has
   `WriteMessage(level log.Level, message string)` (`daemon.LevelMessageWriter`) gets every line
   of the log, at every level and outside debug mode too, with its level; a handler without it
@@ -237,22 +381,32 @@ do about it. Items marked **Required** break or misbehave until they are handled
   members of each group carry them after each cycle (the sizes have no default: 0 skips that
   direction, both 0 is off); a balancer then ranks a member that failed behind the others, once
   one member passed. It costs data on every cycle, so an app should offer it as the user's
-  choice. The result is in `URLTestHistory.Transfer` (not saved, not in the clash API).
+  choice. The result is in `URLTestHistory.Transfer` and its time in `TransferAt` (not saved, not in the
+  clash API); hiddify-core sends both to the app in `OutboundInfo.transfer_check`.
 - **Ranking by transfer speed.** With the transfer check's `concurrency: 1` and a balancer's
   `transfer_weight`, the member that moves the check's sizes fastest is chosen; the time is in
   `URLTestHistory.TransferTime` (ms, not saved). The sizes must be large enough to measure (about
-  512 KiB down), which costs that much data per candidate per cycle (hiddify-app #2939).
+  512 KiB down), which costs that much data per candidate per cycle (hiddify-app #2939). With `rest` the check leaves
+  the line to the user between two of them; hiddify-core sends `2` for its speed goal, nothing to change in the app
+  (hiddify-app #3178).
 - **The failure check is a monitoring option, off unless sent.** `experimental.monitoring.
   failure_check` (`failures`, `window`, `min_interval`; 5, 30s, 30s when 0) makes the router
   report how every connection through an outbound went to the monitoring (`adapter.DialObserver`):
   answered at the destination's first byte, failed when it did not open or was closed before any
   answer while the app waited. An outbound whose last test answered and whose connections to that
-  many different hosts, each answered before through some outbound, fail within the window shows
-  as unavailable for now (`Tentative`, its connections stay) and is tested at once: the URL test,
+  many different hosts, each answered before through some outbound, fail within the window is
+  tested in the background, at least `retest_gap` (30 s) after its last test (it keeps its last result and its connections): the URL test,
   then a TLS handshake to a few of the sites that failed (a ping alone passes a server that closes
   every connection unanswered, hiddify-app #2991). It is marked failed only when that test fails,
   so the groups leave a dead server in seconds. The proxy list shows the reason as its error.
   hiddify-core sends it on every build. Hot reloaded like `transfer_check`.
+  Sites that never answered are tried through up to three other outbounds too, but only those the route
+  rules allow the site: the outbound it was routed to, or what that group can select. Nothing to do in the app.
+  `disable_comparison: true` turns the comparison off, for names that not even the other members of the
+  group may see; an outbound that answers its ping and never carried a site is then not
+  found. It covers the failure check only: the test URLs still go through every outbound.
+  hiddify-core builds the `monitoring` options itself and does not take this one from a profile, so
+  in the app it has no effect until hiddify-core sends it.
 - **IPv6 for the apps is off by default, and verified per proxy when on.** hiddify-core answers
   the apps with `ipv4_only` DNS rules and rejects every IPv6 destination before the sniff rule
   (so before the handshake) unless the IPv6 mode turns IPv6 on; the app's routing page says why
@@ -400,7 +554,8 @@ do about it. Items marked **Required** break or misbehave until they are handled
   start, above 3 minutes a deep one with that limit; `deep_concurrency`, `block_bits_ipv4`,
   `block_bits_ipv6`) are in the scanner objects of `warp` and `psiphon`; hiddify-core
   sets them on the unblocker hop only. Scans run 8 (WARP) or 16 (Psiphon) probes at once on
-  phones and 32 or 48 on desktops, and at most 32 or 128 for the whole process. The scanners that
+  phones and 32 or 48 on desktops, and at most 32 or 128 for the whole process; MASQUE scans run 4 at once on each HTTP version, all outbounds
+  together, unless `concurrency` is set: leave it unset, as more can get the route blocked. The scanners that
   reach the network directly (no detour, or a direct one) share one store for the process,
   under the cache key `edge-scanner`; it is kept 30 days, in a compact form that an older core
   cannot read (it starts over). A Psiphon outbound with a `direct` detour is a first hop too.
@@ -455,7 +610,7 @@ do about it. Items marked **Required** break or misbehave until they are handled
   API (often blocked). ray2sing writes `masque://` links to this option, and their `inner=` link as
   a second outbound whose detour is the first.
 - **Self-hosted MASQUE.** Use upstream's `masque-client` (and `masque-server`). The Hiddify
-  `masque` type is WARP only.
+  `masque` type is for WARP, and for a `masque-server` whose users have a `public_key`.
 - **Display types.** WARP shows `WARP · WG`, `WARP · AWG` or `WARP · MASQUE`; the `masque`
   outbound shows `WARP · MASQUE`. After them comes the endpoint the scanner chose
   (` · 🔍 <address:port>`, or ` · 🔍 Not found`). If the app maps display types to icons or
@@ -561,18 +716,22 @@ do about it. Items marked **Required** break or misbehave until they are handled
   [the scanner](features/protocols/warp-scanner.en.md):
   - MASQUE (outbound and the warp endpoint's `masque`): `server_names` (more server names,
     searched like the noise presets; `*.domain` gets a random label), `tls.disable_sni`, `opener`
-    (STUN and QUIC v2 packets ahead of HTTP/3), `data_check` (a DNS query through the tunnel
-    before it counts as connected) and `refused_retries`, which is **on by default** (3): a
+    (STUN and QUIC v2 packets ahead of HTTP/3), `data_check` (DNS queries and a 100 KB download
+    through the tunnel before it counts as connected), `stall_timeout`, which is **on by default**
+    (6 s) in the warp endpoint only: a connection that sends and gets nothing back is left for another endpoint, and `refused_retries`, which is **on by default** (3): a
     server that answers CONNECT-IP with 400 is tried again at once on a new connection.
+    HTTP/3 connections also carry a QUIC connection ID now; `disable_connection_id` turns it off.
   - warp endpoint: `nat64` (dial the WireGuard peer through a public NAT64 behind a detour, so
     the exit is abroad), `persistent_keepalive_interval`, `peer_outside_ranges` (`last` by
     default, a behaviour change: an API peer outside WARP's ranges is dialed last) and
     `profile.check_on_reject` (on by default).
   - scanner: `mode: stealth`, `probe_interval`, `probe_jitter`, `enough`, `port_order`,
-    `exclude_addresses`.
+    `exclude_addresses`, `colos` and `exclude_colos` (keep to, or stay away from, Cloudflare data centers by
+    airport code; the app's scanner settings have both).
   The NAT64 gateways are run by third parties, who see the tunnel's timing and volume: that is
-  why `nat64` stays off unless the config asks for it. hiddify-core turns `opener`, `data_check`
-  and `nat64` on only for `aether://` links, as Aether does by default.
+  why `nat64` stays off unless the config asks for it. hiddify-core turns `opener`
+  and `nat64` on only for `aether://` links, as Aether does by default, and `data_check` for every
+  WARP endpoint that can run MASQUE, unless the link says `data_check=0`.
 - **Exit abroad for MASQUE (`handshake_detour`, Aether's handoff).** The MASQUE HTTP/3 handshake
   goes through the outbound named there (for example a Psiphon outbound with `egress_region`), then
   the QUIC connection moves to a direct socket, so the exit follows the detour and the traffic goes
@@ -600,6 +759,11 @@ do about it. Items marked **Required** break or misbehave until they are handled
   (first-alive) sends everything through one member: `Balancer.SendsThroughOne` tells the core to
   show it as the member in use.
 
+- **The proxies of a chain hop have a keep top of their own (hiddify-app#3166).** hiddify-core puts the proxies that a
+  hop takes from another profile in `keep_top.separate`, by the hop's filter (`profile.filter` of `unblocker` and
+  `extra-security`, with the names a profile's filter has: `keep-top`, `keep-tags`, `keep-names`, ...). The app sends it from
+  the hop's own filter of that profile; without it, the main profile's `keep-top` settings count for the hop too. Changing it
+  while connected needs only the hot reload. See [lazy outbounds and keep top](features/groups/keep-top.en.md).
 - **Keep top is the core's own now, and the proxy list is always whole.** hiddify-core no longer
   drops proxies from the config and hot reloads to keep the fastest few. With `keep-top`,
   `keep-top-countries` or keep-top answering set, it marks the profile's proxies `lazy`, whatever
@@ -628,13 +792,20 @@ do about it. Items marked **Required** break or misbehave until they are handled
   app does not send `keep-top-batch` yet; the core's default is 10. `keep-top-first-found` (the
   user's switch) sets `keep_top.first_found`, and hiddify-core sets `first_found_count` to
   max(2 × count, min(20, 4 × count)) so the pick keeps the fastest of more than count working. `keep-top-max-ping` (milliseconds, the
-  user's ping limit) sets `keep_top.max_delay`: slower proxies rest like dead ones. Changing `keep-top`,
-  `keep-top-batch`, `keep-top-quick` or `keep-top-countries` while connected needs only the hot
+  user's ping limit) sets `keep_top.max_delay`: slower proxies rest like dead ones. `keep-top-same-country` (the user's switch) sets
+  `keep_top.same_country`: only proxies whose server is in the country of their exit are kept, and it
+  turns keep top on by itself, as `keep-top-countries` does. Changing `keep-top`,
+  `keep-top-batch`, `keep-top-quick`, `keep-top-countries` or `keep-top-same-country` while connected needs only the hot
   reload the app already asks for after a settings change: it changes no outbound, so the core
   is not restarted and no connection is cut. Fewer to keep takes effect at once, by the pings
   the core has; more starts a pick for the others while the kept ones stay in use. Turning keep
   top on or off replaces the profile's proxies (still a hot reload). `keep-tags` (keep chosen)
-  still drops the other proxies from the config.
+  still drops the other proxies from the config. A proxy the filters leave out but a running one
+  goes through (its detour) still runs, as `keep_top.helpers`: no group and no list has it.
+- **Fields that can not be read.** A link with an optional field that can not be read (`fm`, `dialMode`, `quicParams`, the
+  XHTTP `extra`) keeps its server, which runs without the field. ray2sing puts the field and the reason in the dialer
+  option `field_errors`, which changes nothing in how the proxy runs; hiddify-core tells them in
+  `OutboundInfo.field_errors`, and the app lists them in the proxy's details.
 - **finalmask follows Xray v26.10.** `xdns` takes `domains` as `{"names": [...]}` and
   `resolvers` as `{"addrs": [...]}`, with DoH resolvers (`https://…` plus `tlsConfig`); the older
   string forms still load. New masks: `udphop`, noise `type: "exp"` and `script`. Masks are now
@@ -643,9 +814,9 @@ do about it. Items marked **Required** break or misbehave until they are handled
   in link parsing for the new masks.
 - **XDRIVE.** The `xdrive` transport needs VLESS with `encryption` for an Xray server. The
   outbound's `server` and `server_port` are required but unused; the app may show them as
-  meaningless for such a profile. Each proxy connection is its own storage session, since the
-  client has no Mux.Cool: a profile on Google Drive is slow and spends API quota, so a URL test
-  every few minutes costs a session each time.
+  meaningless for such a profile. All proxy connections share storage sessions (Mux.Cool), which
+  close after 16 idle seconds: a profile on Google Drive is still slow and spends API quota, so a
+  URL test every few minutes costs a session each time.
 
 - **URL test.** A dial that fails because the path is dead moves the group to another member
   immediately, without closing live connections, so the selected member can change between tests.
@@ -703,15 +874,20 @@ do about it. Items marked **Required** break or misbehave until they are handled
   link of a call it creates, which is how the user learns it.
 - Account cookies and the Dion password are stored in the config in plain text; store configs
   that contain them with the same care as other credentials.
-- Only the server side (inbound) needs an account; the client joins as a guest. Bitrix24 has no
-  server side in this build.
-- **Known limitations.** A call that ends by itself is not joined again, and a client whose first
-  join fails is not tried again. In both cases the tunnel stays down until the core restarts,
-  and the outbound does not say so: connections through it time out. If the app ships the call
-  tunnel, restarting the core (reconnect) is the way out for the user. The `vk` server side also
-  serves a client that uses the data channel past the router. See "Known limitations" in the
+- Only the server side (inbound) needs an account; the client joins as a guest. Blink is the
+  exception: both sides need one. Bitrix24 has no server side in this build.
+- **Blink login.** With `credentials_path` set and no login yet, the core writes a login link to the
+  log at level info ("call[blink]: log in: open this link …") and waits until it is opened in the Blink
+  app. The log is the only place that shows it, so an app that ships Blink must let the user see it
+  there. The link logs in, so it must not be in a shared log: the reports of the core remove it.
+- **`credentials_path` is a file name**, kept in `data/call` of the working directory, which must
+  stay between runs. The files hold logins: leave them out of backups and of diagnostics that are
+  shared. Deleting a profile does not delete its file.
+- **Known limitations.** The client side connects again by itself, at the start and when its call
+  ends. The server side does not always. The `vk` server side also serves a client that uses the
+  data channel past the router. See "Known limitations" in the
   [call tunnel page](features/protocols/call.en.md).
-- Not tested end to end in Hiddify.
+- Not tested on any of the real services in Hiddify.
 
 ## Real Delay in hiddify-app
 
@@ -740,7 +916,8 @@ The fork now follows upstream `testing` at `4047513ce96b` (after beta.1). Upstre
 changed the same code; Hiddify fixes were kept on top. For hiddify-core and the app:
 
 - **SSTP.** New `sstp-client` / `sstp-server` endpoints; tag `with_sstp` is in `TAGS`. hiddify-core
-  needs it in `PROTOCOL_TAGS`. See [SSTP](features/protocols/sstp.en.md).
+  needs it in `PROTOCOL_TAGS`. New `path` on both and `"tls": {"enabled": false}` on the server; an older core
+  refuses a config that has `path`. See [SSTP](features/protocols/sstp.en.md).
 - **TLS fragment is a string.** `tls_fragment` (route action and outbound TLS) is `segment`,
   `disorder` or `record`, not a bool; `tls_record_fragment` is gone. A bool `true` in an old profile
   has to become `"segment"`.
@@ -761,6 +938,17 @@ changed the same code; Hiddify fixes were kept on top. For hiddify-core and the 
   setting is on, and call `UpdateDefaultInterface` again when any network comes, goes or gets
   addresses, as the core reads the list of networks only then. A VPN network must be reported as
   `InterfaceTypeOther`, or the core would use it as one of the networks.
+
+## Fork sync of December 2026
+
+- **Silent proxies.** An HTTP or SOCKS proxy that accepts and never answers fails after 15 s, so the app shows an error sooner.
+- **Failed Tailscale.** The core starts without it. `TailscaleEndpointStatus` has the backend state `Failed`, and its
+  `stateText` holds the reason: show it.
+- **Bad AmneziaWG sizes.** Such a proxy loads as an invalid outbound with its error; the rest of the profile works.
+- **Servers.** A MASQUE server ignores the routes its clients announce unless the user has `allowed_routes`. An XHTTP server
+  believes `X-Forwarded-For` only from private addresses or `trusted_proxies`: list the CDN's ranges there.
+- **New options.** `disable_connection_id` (WARP over MASQUE; `disable-connection-id` in hiddify-core's WARP hop) and
+  `tcp_fragment` (mieru), both off by default.
 
 ## Repositories
 

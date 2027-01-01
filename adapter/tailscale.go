@@ -53,6 +53,7 @@ type TailscalePingResult struct {
 
 type TailscaleEndpointStatus struct {
 	BackendState       string
+	Error              string //H: why the endpoint failed to start
 	AuthURL            string
 	NetworkName        string
 	MagicDNSSuffix     string
@@ -98,6 +99,7 @@ type TailscalePeer struct {
 
 type ShellSession interface {
 	MasterFD() int32
+	StderrFD() int32
 	Resize(rows int32, cols int32) error
 	Signal(signal int32) error
 	WaitExit() (int32, error)

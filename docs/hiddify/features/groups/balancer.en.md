@@ -34,8 +34,69 @@ balancer uses the delay from the last test:
 
 For UDP connections, the group uses only the members that support UDP, when there are any.
 
-When a connection through a member fails to open, that member is tested again at once. The
-connection is not retried on another member.
+When a connection through a member fails to open, that member is tested again, at once or `retest_gap` (30 s) after its last
+[test](monitoring.en.md); not when the app canceled the connection.
+
+### When a member does not open a connection
+
+A server that goes silent holds each connection until its handshake times out, 15 seconds with
+TLS, and only then does the connection fail. With `failover_delay`, a connection that its member did not
+open within that time, or failed to open, is opened through the next member as well, and through the one after it when
+that one does no better: `failover_members` in all, its own included. The first to open
+carries the connection and counts as its member; the others are given up. TCP and UDP connections alike.
+
+- The next member is the fastest of those whose last test, of this run, answered; one on another server goes before one
+  that shares the server of a member already tried. Without any, one that answered in the previous run, then one that
+  is invalid (below), and then one that was not tested yet: right after a start none was, and the first member may be
+  down. One whose last test failed is not tried.
+- A member that was only slow keeps its chance to open first.
+- One connection does not move the group's selection. The member that failed is tested (at most every `retest_gap`), and the result decides.
+- With no other member to try, the connection waits for its own, as without the option.
+- With `consistent-hashing`, `sticky-sessions` and `pool`, a site whose member is silent is
+  reached from another member's address meanwhile.
+- It covers the opening only. A connection that opened and then stalls is left to the
+  [failure check](monitoring.en.md) and the tests: what the app has sent is never sent twice.
+
+A member may answer its tests and still fail the apps' connections. With `failover_invalid_after`, a member that failed
+that many connections in a row which another member then carried, up to the destination's first answer, is tested
+in the background with the sites that failed, and stays in use meanwhile. Only when none of them answers through it, while one still
+does through the member that carried it, is it invalid for `failover_rest`: the strategy takes it for failed, so new connections go
+elsewhere at once. Otherwise it is kept, and counted from the start.
+
+A server may also lose a part of its connections and carry the others: a filter drops some of the new ones, or it has
+too many users. Its pings mostly answer, and so do the sites that failed, so no test finds it. A member is therefore invalid as well when
+`failover_invalid_after` of its last connections (four times that many: 5 of 20) were lost to it and carried by another member,
+in at least three separate stretches, and the time they waited, shared among all of them, is more than what another member's
+ping adds. An outage, however many connections it takes, is one stretch, and is left to the tests. When `failover_members` members
+lose connections one after the other, or no member is left that does not, it is the network that loses them: all are valid
+again, and none is judged by it for `failover_rest`.
+
+- One connection answered through the member itself starts the count in a row again. Failures within one second count as one, and
+  one site that was moved off the member (`site_failures`) counts once.
+- Its open connections stay; only a failed test closes them.
+- It is valid again after `failover_rest`, when the network changes, and when a connection is answered through it, unless it
+  is invalid for the part it loses: it always carried some.
+- It is used all the same while no other member answers.
+
+hiddify-core sets 4 seconds, 3 members and 5 failures on its groups of servers, and has keep top keep at least 3 servers
+in the automatic modes, so there is a next one.
+
+### When one site fails through a member
+
+A server may work and still not carry one site, blocked at its exit for example. Its tests answer, so
+every strategy but `round-robin` sends the site to it again at each try. With `site_failures`, a site
+whose last connections through its member, that many in a row, all failed (not opened, or closed or silent
+before any answer) goes through the best other member that answers its tests. Failures within one second
+count as one, and an answer or a network change clears them. `site_retry_after` after the last failure, the
+site goes to its own member again. A site that fails through three members is taken for down and stays with its own.
+Other sites are not touched. It covers the TCP connections of the apps, whose answers the router watches.
+
+hiddify-core sets `site_failures` to 2 on its groups of servers.
+
+### IPv6
+
+A group that spreads its connections counts as carrying IPv6 only when every member it uses now is known to
+(for a `pool`, its slots). `lowest-delay` and a `pool` of one follow their one member.
 
 ### Which connections are closed
 
@@ -72,6 +133,10 @@ hiddify-core shows a `round-robin` group in the app as its fastest member, and k
 until another one is faster by more than the larger of 50 ms and a tenth of its delay, or it
 stops answering; during a regular cycle, until it stops answering.
 
+`Balancer.InUse` names the members that carry the group's connections now: the one member of `lowest-delay` or of a `pool`
+of one slot, or the working slots of a larger `pool`. It is empty for the other strategies, which choose among all the
+members for each connection. hiddify-core sends it to the app, which marks these servers in its list.
+
 ### Strategies
 
 - **`round-robin`** (default): members are sorted by delay, and connections take turns among
@@ -85,6 +150,9 @@ stops answering; during a regular cycle, until it stops answering.
   member is live, the selection stays. A member that took the selection with a real ping stays
   for `min_stay` (30 s when unset) while it answers, whatever faster result comes in, then the best known takes it: the
   first cycle's results arrive one by one, and the selection hopped at each faster one. A ping
+  for 30 s while it answers, whatever faster result comes in, then the best known takes it, for TCP and
+  UDP, also when no new result comes in at that time: the first cycle's results arrive one by one, and
+  the selection hopped at each faster one. A ping
   cached from the previous run decides nothing and is not shown: it only orders the members
   until the real pings arrive (the first choice at start, and the order the cycle tests them
   in). A cached pick is left for a better cached one and for the first real ping that works,
@@ -183,6 +251,12 @@ until it fails (its first-alive goal).
 | `transfer_weight` | number | `0` | For `lowest-delay`: rank a member by its delay plus this many times the time its transfer check took, in ms; needs the monitoring's `transfer_check`. `0` ranks by delay alone. |
 | `min_stay` | duration | `30s` | For `lowest-delay`: how long a member that took the selection with a real ping stays while it answers. A member that stops answering is left at once. |
 | `switch_confirmations` | int | `1` | For `lowest-delay`: in how many consecutive measurements a member must be faster than the selected one by more than the tolerance before it takes the selection. One fast ping on a jittery network does not move the selection. |
+| `failover_delay` | duration | `0` (off) | A connection its member did not open within this, or failed to, is opened through the next best member as well; the first to open carries it. |
+| `failover_members` | int | `3` | For `failover_delay`: how many members a connection may be opened through, its own included. |
+| `failover_invalid_after` | int | `0` (off) | For `failover_delay`: a member that failed this many connections in a row that another one carried is tested with the sites that failed, and is invalid if that test fails. One that lost this many of its last connections, four times as many, now and then is invalid too. |
+| `failover_rest` | duration | `10m` | For `failover_invalid_after`: how long it is invalid. |
+| `site_failures` | int | `0` (off) | After this many failed connections in a row to one site through its member, the site goes through the best other member. |
+| `site_retry_after` | duration | `10m` | For `site_failures`: how long after the last failure the site goes to its own member again. |
 
 ## See also
 

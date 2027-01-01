@@ -9,10 +9,10 @@
 
 ## قابلیت‌ها
 
-- [تکه‌تکه کردن TLS](features/tls-fragment.fa.md): ClientHello را با مکث به تکه‌های کوچک تقسیم می‌کند تا DPI نتواند نام سرور را بخواند.
+- [تکه‌تکه کردن TLS](features/tls-fragment.fa.md): ClientHello را با مکث به تکه‌های کوچک تقسیم می‌کند تا DPI نتواند نام سرور را بخواند؛ یا فقط تا پایان نام (`sni`)، با سقفی برای جمع مکث‌ها.
 - [ترفندهای TLS](features/tls-tricks.fa.md): نام سرور با حروف بزرگ و کوچک درهم و یک افزونهٔ padding در ClientHello.
 - [جعل SNI بدون root](features/sni-spoof-fake-ttl.fa.md): روش جعل `fake-ttl` و ماسک finalmask با همین نام، یک ClientHello جعلی با TTL کمتر از فاصله تا سرور می‌فرستند؛ روی لینوکس و اندروید بدون root.
-- [REALITY در هیدیفای](features/reality-hiddify.fa.md): key share پساکوانتومی، گزینهٔ `key_share` و تکه‌تکه کردن روی REALITY.
+- [REALITY در هیدیفای](features/reality-hiddify.fa.md): key share پساکوانتومی، گزینهٔ `key_share`، امضای ML-DSA-65 و تکه‌تکه کردن روی REALITY.
 - [پروتکل PROXY](features/proxy-protocol.fa.md): ورودی‌ها هدر PROXY protocol را می‌خوانند و خروجی direct آن را می‌فرستد.
 - [ساعت پس‌زمینه](features/background-clock.fa.md): ساعت نادرست دستگاه از روی سرور ساعت جبران می‌شود، بدون معطل کردن شروع، و مقدار آن برای اجرای بعد می‌ماند.
 - [پردازنده‌های تطبیقی](features/adaptive-processors.fa.md): هسته تا وقتی کار کمی دارد روی یک پردازندهٔ Go اجرا می‌شود و زیر بار پردازندهٔ بیشتری می‌گیرد؛ این کار مصرف CPU تونل‌های QUIC، WireGuard و OpenVPN را در macOS نصف می‌کند.
@@ -26,40 +26,47 @@
 - [آزمایش مسیر](features/route-probe.fa.md): مسیریاب بدون باز کردن اتصال می‌گوید اتصال به کدام قانون و خروجی می‌رسد، و ردگیری DNS می‌گوید کدام قانون‌ها و سرورهای DNS به کار رفتند.
 - [خواب، بیداری و قانون‌های وای‌فای](features/sleep-wake-wifi.fa.md): در لینوکس دسکتاپ شبکه دور خواب، با سیگنال logind، مثل ویندوز متوقف و بازنشانی می‌شود، و قانون وای‌فایی که بارگذاری مجدد داغ اضافه کند پایشگر وای‌فای را راه می‌اندازد.
 - [چرخش لاگ](features/log-rotation.fa.md): هر اجرا فایل لاگ خودش را می‌نویسد، آخرین‌ها به شکل zip نگه داشته می‌شوند و همه با هم زیر `output_max_size` می‌مانند.
+- [اتصال‌های نیمه‌بسته](features/half-closed-connections.fa.md): اتصالی که یک طرفش تمام شده و ۲ دقیقه داده‌ای نداشته بسته می‌شود.
+- [QUIC ردشده](features/refused-quic.fa.md): سایت QUIC که قانونی آن را رد کرده، با تکرار اتصال توسط مرورگر هم رد می‌ماند.
+- [کاربران زنده](features/live-users.fa.md): بارگذاری مجدد داغی که فقط کاربران یک سرور یا peerهای یک سرور WireGuard را تغییر می‌دهد، آن‌ها را بدون قطع اتصال هیچ کاربر دیگری اضافه و حذف می‌کند.
 
 ## پروتکل‌ها
 
 - [WARP](features/protocols/warp.fa.md): WARP کلادفلر روی WireGuard، AmneziaWG یا MASQUE، با ثبت حساب رایگان، بسته‌های نویز و اسکنری که برای هر شبکه جدا به نشانی دیگری می‌رود.
 - [اسکنر و noise در WARP](features/protocols/warp-scanner.fa.md): اسکنر endpoint، حالت‌ها و پیش‌تنظیم‌های noise (DNS، QUIC، SIP، تصادفی)، جست‌وجوی noise و حالت auto چطور راهی برای عبور پیدا می‌کنند.
-- [WARP روی MASQUE](features/protocols/warp-masque.fa.md): outbound مستقل `masque` برای WARP روی HTTP/3، HTTP/2 یا هر دو، با دستگاهی که جای دیگری ثبت شده؛ برای ثبت دستگاه، endpoint ‏`warp` با `mode` برابر `masque` را به کار ببرید؛ برای سرور MASQUE شخصی، از `masque-client` در sing-box اصلی استفاده کنید.
+- [WARP روی MASQUE](features/protocols/warp-masque.fa.md): outbound مستقل `masque` برای WARP روی HTTP/3، HTTP/2 یا هر دو، با دستگاهی که جای دیگری ثبت شده؛ برای ثبت دستگاه، endpoint ‏`warp` با `mode` برابر `masque` را به کار ببرید؛ برای سرور MASQUE شخصی، از `masque-client` در sing-box اصلی یا `masque-server` با کاربران کلیددار استفاده کنید.
 - [AmneziaWG](features/protocols/amneziawg.fa.md): WireGuard با بسته‌های بی‌معنی، handshakeهای padding‌دار و نوع پیام‌های دلخواه که شناسایی WireGuard را خنثی می‌کنند.
-- [WireGuard: افزوده‌های هیدیفای](features/protocols/wireguard-hiddify.fa.md): بسته‌های نویز پیش از handshake، نام کاربر برای هر peer، بازیابی سوکت و تکه‌تکه کردن UDP که به‌طور پیش‌فرض روشن است.
+- [WireGuard: افزوده‌های هیدیفای](features/protocols/wireguard-hiddify.fa.md): بسته‌های نویز پیش از handshake، نام کاربر برای هر peer، بازیابی سوکت، عوض کردن پورت و تکه‌تکه کردن UDP که به‌طور پیش‌فرض روشن است.
 - [خروجی WireGuard (قالب قدیمی)](features/protocols/wireguard-legacy.fa.md): خروجی قدیمی WireGuard که sing-box اصلی حذفش کرد، نگه داشته شده تا کانفیگ‌های قدیمی هنوز بارگذاری شوند.
 - [رمزگذاری VLESS](features/protocols/vless-encryption.fa.md): رمزگذاری پساکوانتومی VLESS از Xray، با Vision روی آن حتی بدون TLS.
 - [Sudoku](features/protocols/sudoku.fa.md): یک پراکسی رمزشدهٔ TCP که بایت‌هایش را به شکل سرنخ‌های سودوکو می‌فرستد تا ترافیک شبیه متن باشد یا تصادفی بودن کمی داشته باشد، با تونل‌های HTTP اختیاری (build tag `with_sudoku`).
 - [Mieru](features/protocols/mieru.fa.md): یک پراکسی کاملاً رمزشده و padding‌دار روی بازه‌های پورت TCP یا UDP، بدون هیچ الگوی ثابت.
+- [Tailscale](features/protocols/tailscale.fa.md): شروع ناموفق فقط endpoint مربوط به Tailscale را متوقف می‌کند، فایل وضعیت خراب کنار گذاشته می‌شود و اتصال کنترل از پورت 443 است.
 - [Juicity](features/protocols/juicity.fa.md): پراکسی QUIC پروژهٔ dae، با احراز هویت به سبک TUIC و UDP در streamهای مطمئن یا، با `underlay`، به شکل datagram کنار QUIC، به شکل خروجی و ورودی که با سرور و کلاینت مرجع کار می‌کنند.
 - [ShadowQUIC](features/protocols/shadowquic.fa.md): پراکسی QUIC که دست‌دادن JLS آن شبیه یک سایت واقعی است و با رمز احراز می‌کند، بدون گواهی؛ خروجی‌ای که لینک‌های `sq://` را می‌خواند، و ورودی‌ای که هر سایت HTTP/3 را تقلید می‌کند.
 - [TrustTunnel](features/protocols/trusttunnel.fa.md): ترافیک پراکسی به شکل جریان‌های HTTP CONNECT روی HTTP/2 یا HTTP/3.
 - [SSH](features/protocols/ssh.fa.md): یک ورودی سرور SSH برای port forwarding، به‌علاوهٔ UDP روی TCP و اتصال پس‌زمینه برای خروجی SSH.
-- [SSTP](features/protocols/sstp.fa.md): endpoint کلاینت SSTP (VPN داخل HTTPS) از بالادستی، با تگ `with_sstp` و لینک `sstp://` در hiddify-core.
+- [OpenConnect](features/protocols/openconnect.fa.md): کلاینت سرورهای Cisco AnyConnect، ‏ocserv، ‏GlobalProtect، ‏Fortinet، ‏F5، ‏Pulse و Juniper از بالادستی، که دلیل وارد نشدن را می‌گوید، با لینک `openconnect://` در hiddify-core
+- [SSTP](features/protocols/sstp.fa.md): endpoint کلاینت SSTP (VPN داخل HTTPS) از بالادستی، با تگ `with_sstp` و لینک `sstp://` در hiddify-core؛ `path` دلخواه و سرور بدون TLS برای پشت پروکسی HTTPS.
 - [سایفون](features/protocols/psiphon.fa.md): بدون سرور شخصی از راه شبکهٔ سایفون وصل شوید، کشور خروجی را انتخاب کنید، و از راه لبه‌های CDN که اسکنر در شبکهٔ شما پیدا می‌کند fronting کنید.
 - [DNSTT](features/protocols/dnstt.fa.md): ترافیک را درون پرس‌وجوهای DNS از راه resolverهای عمومی می‌برد و خودش آن‌ها را پیدا می‌کند.
 - [MasterDNS](features/protocols/masterdns.fa.md): تونل MasterDnsVPN از راه resolverهای عمومی، با سربار کم، تکرار بسته‌ها روی چند resolver و آزمایش MTU؛ سرور خودش به مقصد وصل می‌شود.
 - [Soar](features/protocols/soar.fa.md): تونل DNS پروژهٔ Lantern، هر resolver یک مسیر جدا با بازیابی سریع از دست رفتن بسته‌ها و کشف resolver، به‌طور پیش‌فرض از راه مجموعهٔ هوشمند؛ لینک‌های `soar://`.
 - [GooseRelay](features/protocols/gooserelay.fa.md): ترافیک را از راه Google Apps Script به سرور خودتان می‌فرستد، پس شبکه فقط HTTPS به گوگل می‌بیند.
-- [تونل تماس](features/protocols/call.fa.md): ترافیک پراکسی را درون یک تماس تصویری در VK، Telemost، Dion، WB Stream یا Bitrix24 می‌برد تا شبیه تماس با یک سرویس داخلی مجاز باشد؛ به‌طور کامل تست نشده است (build tag `with_call`).
+- [Hysteria2 به شکل تماس WebRTC](features/protocols/hysteria2-webrtc.fa.md): مبهم‌سازی و ماسک `webrtc` جریان UDP را شبیه تماس تصویری مرورگر می‌کند، برای سرورهای mihomo و Aetheria هم.
+- [تونل تماس](features/protocols/call.fa.md): ترافیک پراکسی را درون یک تماس تصویری در VK، Blink، Telemost، Dion، WB Stream یا Bitrix24 می‌برد تا شبیه تماس با یک سرویس داخلی مجاز باشد؛ به‌طور کامل تست نشده است (build tag `with_call`).
 - [Tunnel](features/protocols/tunnel.fa.md): یک تونل معکوس که از راه یک سرور عمومی به دستگاه‌های پشت NAT می‌رسد.
 - [Bond](features/protocols/bond.fa.md): هر اتصال را هم‌زمان روی چند خروجی تقسیم می‌کند و در سرور به هم وصل می‌کند تا سرعت اتصال‌های محدودشده جمع شود (build tag `with_bond`).
 
 ## ترنسپورت‌ها
 
-- [XHTTP](features/transports/xhttp.fa.md): ترنسپورت XHTTP از Xray با حالت‌ها، padding، جایگاه‌ها، XMUX و دانلود جداگانه.
+- [XHTTP](features/transports/xhttp.fa.md): ترنسپورت XHTTP از Xray با حالت‌ها، padding، جایگاه‌ها، XMUX، دانلود جداگانه و HTTP/2 کروم.
 - [mKCP](features/transports/kcp.fa.md): mKCP نسخهٔ Xray 26 روی UDP برای شبکه‌های پرافت یا شبکه‌هایی که TCP را کند می‌کنند، پنهان‌شده با ماسک‌های UDP در finalmask (build tag `with_kcp`).
-- [XDRIVE](features/transports/xdrive.fa.md): ترنسپورت ذخیره‌سازی Xray؛ اتصال VLESS در فایل‌هایی روی Google Drive، S3 یا سرویس ذخیره‌سازی دیگر حمل می‌شود و کلاینت هرگز به سرور وصل نمی‌شود (build tag `with_xdrive`).
+- [XDRIVE](features/transports/xdrive.fa.md): ترنسپورت ذخیره‌سازی Xray؛ اتصال VLESS در فایل‌هایی روی Google Drive، S3، پایگاه داده یا سرویس ذخیره‌سازی دیگر حمل می‌شود و کلاینت هرگز به سرور وصل نمی‌شود (build tag `with_xdrive`).
 - [ترنسپورت raw](features/transports/raw.fa.md): ترنسپورت `raw`، تا کانفیگ‌هایی که از Xray تبدیل شده‌اند بارگذاری شوند.
 - [مسیرهای دلخواه gRPC](features/transports/grpc-custom-path.fa.md): مسیرهای چندبخشی gRPC به سبک Xray در `service_name`.
-- [finalmask](features/transports/finalmask.fa.md): ماسک‌های finalmask از Xray (fragment، noise، header-custom، xdns روی UDP، TCP یا DoH، udphop، merge، oob و موارد دیگر) روی هر اتصالی که یک خروجی برقرار می‌کند.
+- [finalmask](features/transports/finalmask.fa.md): ماسک‌های finalmask از Xray (fragment، noise، header-custom، tsudoku، xdns روی UDP، TCP یا DoH، udphop، merge، oob، decoy222، ghost، tcp-reset و موارد دیگر) روی هر اتصالی که یک خروجی برقرار می‌کند.
+- [mend](features/transports/mend.fa.md): ترمیم بسته‌هایی که خط بد گم می‌کند، برای هر پروکسی، با یک تنظیم در هر دو طرف؛ پروکسی‌های TCP را هم روی UDP می‌برد (پیش‌نویس، خاموش مگر روشن شود).
 - [سرور simple-obfs در Shadowsocks](features/transports/shadowsocks-obfs.fa.md): یک سرور simple-obfs روی ورودی‌های Shadowsocks، با یک مقصد فریب وقتی obfs یا ورود شکست بخورد.
 - [rmux](features/transports/rmux.fa.md): یک پروتکل چندگانه‌سازی دیگر برای بردن چند اتصال در یک اتصال، در کنار smux، yamux و h2mux.
 - [مالتی‌پلکس: افزوده‌های هیدیفای](features/transports/multiplex-hiddify.fa.md): پنجرهٔ streamهای yamux تا ۱ مگابایت بزرگ می‌شود تا دانلود سریع از یک stream هر ۲۵۶ کیلوبایت نایستد.
@@ -78,7 +85,7 @@
 - [متعادل‌کننده](features/groups/balancer.fa.md): اتصال‌ها را با round robin، کمترین تأخیر، consistent hashing، ‏sticky session یا یک مخزن چسبنده (pool) میان اعضا پخش می‌کند.
 - [جایگزین](features/groups/fallback.fa.md): اعضا را به ترتیب امتحان می‌کند و عضوی را که شکست خورده تا مدتی کنار می‌گذارد.
 - [تست URL: افزوده‌های هیدیفای](features/groups/urltest.fa.md): نشانی‌های تست بیشتر، حالت `failover` و رفتن به عضو دیگر با اولین اتصال ناموفق.
-- [پایش](features/groups/monitoring.fa.md): تست پس‌زمینهٔ همهٔ خروجی‌ها برای تأخیر و IP خروجی، که نتیجه‌اش به گروه‌ها داده می‌شود.
+- [پایش](features/groups/monitoring.fa.md): تست پس‌زمینهٔ همهٔ خروجی‌ها برای تأخیر و IP خروجی، که نتیجه‌اش به گروه‌ها داده می‌شود. با `failure_check.disable_comparison` مقایسهٔ جدید خطا بین خروجی‌ها انجام نمی‌شود.
 - [خروجی‌های تنبل و keep top](features/groups/keep-top.fa.md): خروجی‌هایی که با اولین استفاده ساخته و در بی‌کاری بسته می‌شوند، و فقط سریع‌ترین چندتای آن‌ها در استفاده، که چندتا چندتا پیدا می‌شوند، تا پروفایلی با صدها پروکسی در حافظهٔ گوشی جا شود.
 - [تأخیر یکسان](features/groups/unified-delay.fa.md): تست‌های URL زمان یک رفت‌وبرگشت HTTP را روی اتصال باز می‌سنجند، تا تأخیرها میان پروتکل‌ها قابل مقایسه باشند.
 
@@ -96,7 +103,7 @@
 - [reF1nd/sing-box](https://github.com/reF1nd/sing-box): DNS group، بازیابی WireGuard و رفع اشکال‌های دیگر.
 - [kyochikuto/sing-box-plus](https://github.com/kyochikuto/sing-box-plus): probe مربوط به WireGuard در اسکنر WARP.
 - [XTLS/Xray-core](https://github.com/XTLS/Xray-core): XHTTP، mKCP، XDRIVE، finalmask و رمزنگاری VLESS.
-- [patterniha/Xray-core](https://github.com/patterniha/Xray-core): ماسک‌های `merge` و `oob`.
+- [patterniha/Xray-core](https://github.com/patterniha/Xray-core): ماسک‌های `merge`، `oob` و `decoy222`.
 - [PoriyaVali/mirage](https://github.com/PoriyaVali/mirage): ماسک `mirage`.
 - [amnezia-vpn/amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go): AmneziaWG.
 - [enfein/mieru](https://github.com/enfein/mieru): Mieru.
@@ -125,10 +132,10 @@
 - [patterniha/MITM-DomainFronting](https://github.com/patterniha/MITM-DomainFronting): نام‌های سرور در فهرست لبه‌های CDN.
 - [Psiphon-Labs/psiphon-tls](https://github.com/Psiphon-Labs/psiphon-tls) و [Psiphon-Labs/quic-go](https://github.com/Psiphon-Labs/quic-go): TLS و QUIC در Psiphon.
 - [Diniboy1123/usque](https://github.com/Diniboy1123/usque): WARP روی MASQUE.
-- [shtorm-7/connect-ip-go](https://github.com/shtorm-7/connect-ip-go)، [shtorm-7/sing-dns](https://github.com/shtorm-7/sing-dns) و [shtorm-7/dnscrypt](https://github.com/shtorm-7/dnscrypt): فورک‌هایی که sing-box-extended به کار می‌برد.
+- [shtorm-7/sing-dns](https://github.com/shtorm-7/sing-dns) و [shtorm-7/dnscrypt](https://github.com/shtorm-7/dnscrypt): فورک‌هایی که sing-box-extended به کار می‌برد.
 - [starifly/sing-vmess](https://github.com/starifly/sing-vmess): رمزنگاری VLESS.
 - [refraction-networking/utls](https://github.com/refraction-networking/utls) و [metacubex/utls](https://github.com/metacubex/utls): اثرانگشت‌های TLS.
-- [GFW-knocker](https://github.com/GFW-knocker): بسته‌های noise در WireGuard.
+- [GFW-knocker](https://github.com/GFW-knocker): بسته‌های noise در WireGuard، ماسک‌های finalmask با نام `ghost` و `tcp-reset`، بسته‌های ماسک `noise`، عوض کردن پورت WireGuard، و MASQUE با اثر انگشت مرورگر و سرور برای کلاینت‌های کلیددار.
 - [cretz/bine](https://github.com/cretz/bine): Tor درون برنامه.
 - [xtaci/kcp-go](https://github.com/xtaci/kcp-go): mKCP.
 - [Pion](https://github.com/pion): WebRTC برای تونل تماس.

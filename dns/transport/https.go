@@ -52,6 +52,7 @@ type HTTPSTransport struct {
 	transportAccess  sync.Mutex
 	transport        *HTTPSTransportWrapper
 	transportResetAt time.Time
+	answeredAt       time.Time //H: the last answer, of any query
 }
 
 func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options option.RemoteHTTPSDNSServerOptions) (adapter.DNSTransport, error) {
@@ -76,24 +77,14 @@ func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options
 		tlsConfig.SetNextProtos([]string{"h2", "http/1.1"})
 	}
 	headers := options.Headers.Build()
-	host := headers.Get("Host")
-	if host != "" {
-		headers.Del("Host")
-	} else {
-		if tlsConfig.ServerName() != "" {
-			host = tlsConfig.ServerName()
-		} else {
-			host = options.Server
-		}
-	}
-	destinationAddress := M.ParseSocksaddrHostPort(host, options.ServerPort)
 	destinationURL := url.URL{Scheme: "https"}
-	if options.ServerPort != 0 && options.ServerPort != 443 {
-		destinationURL.Host = destinationAddress.String()
-	} else if destinationAddress.IsIPv6() {
-		destinationURL.Host = "[" + destinationAddress.AddrString() + "]"
+	if host := headers.Get("Host"); host != "" {
+		headers.Del("Host")
+		destinationURL.Host = host
+	} else if tlsConfig.ServerName() != "" {
+		destinationURL.Host = badhttp.FormatHostPort(tlsConfig.ServerName(), options.ServerPort, 443)
 	} else {
-		destinationURL.Host = destinationAddress.AddrString()
+		destinationURL.Host = badhttp.FormatHostPort(options.Server, options.ServerPort, 443)
 	}
 	path := options.Path
 	if path == "" {
@@ -199,13 +190,16 @@ func (t *HTTPSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 		if errors.Is(err, context.DeadlineExceeded) {
 			t.transportAccess.Lock()
 			defer t.transportAccess.Unlock()
-			if t.transportResetAt.After(startAt) {
+			if t.transportResetAt.After(startAt) || t.answeredAt.After(startAt) { //H: the connection answers others, which closing it would interrupt
 				return nil, err
 			}
 			t.resetTransportLocked()
 		}
 		return nil, err
 	}
+	t.transportAccess.Lock()   //H
+	t.answeredAt = time.Now()  //H
+	t.transportAccess.Unlock() //H
 	return response, nil
 }
 

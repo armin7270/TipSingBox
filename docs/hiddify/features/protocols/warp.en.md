@@ -37,6 +37,11 @@ Limits: noise does not help against a filter that blocks all UDP, or all traffic
 Cloudflare's WARP ranges. The traffic is still WireGuard after the noise, so a filter that
 checks the whole flow can still find it.
 
+On a line that cuts every connection to WARP off after some 100 KB, a WireGuard or AmneziaWG session moves between many of WARP's
+addresses while it is in use, when the `scanner` is on. That is kept for the network for a day, and dropped when a tunnel passes on one address. It finds them with small questions through the tunnel, a few hundred a second
+during a fast transfer, each of them an entry in the router for some seconds. While nothing goes through the tunnel its keepalives keep one
+address open, and no others are looked for. MASQUE over HTTP/3 needs none of this, so `auto` prefers it.
+
 ## How it works
 
 **Devices.** WARP needs a device registered with Cloudflare for each tunnel: a WireGuard one, an
@@ -102,6 +107,17 @@ connects right after enrolment.
   again (at most every 10 minutes) and moves to another tunnel that answers. `server` and
   `server_port` apply to the WireGuard peer only. Until it has chosen, the display type is
   `WARP · Auto`, with ` 🔍 Searching...` during the race.
+  Without a `masque` block, its MASQUE connects as an Aether link does: eight server names in turn, the
+  opener, and the data check.
+
+**Data, not only the handshake.** Some networks let the WireGuard handshake through and drop all that follows.
+So after the handshake the tunnel downloads 100 KB from Cloudflare by plain HTTP, and only then is it ready
+(MASQUE has its own `data_check`). When nothing comes in for 6 seconds, or the download stalls, or the 200 packets after it cut the tunnel off, `auto` goes on
+to another tunnel and does not take this one first at the next start; with one mode, the scanner looks for
+another endpoint and noise, up to 6 times. A server that refuses or sends less counts as data. A tunnel through
+which much goes out and nothing comes in for 10 to 20 seconds is checked again. When no tunnel carries data, `auto`
+starts over after 5 seconds, and waits longer each time, up to 5 minutes. A `wg` or `awg` endpoint without the
+scanner has nothing to move to and is not checked.
 
 Without `mode`, `awg` and `masque` together are a config error. When the first start fails
 (AmneziaWG fails at once when its detour does not work yet), it is tried again in the same way as
@@ -411,12 +427,12 @@ Ranges take a number (`5`), a string (`"5-10"`) or an object (`{"from": 5, "to":
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | bool | `false` | Scan for an endpoint that answers, and fail over. |
-| `ports` | list of numbers | profile's ports, or a built-in list of WARP ports | Ports to try on random addresses. |
+| `ports` | list of numbers | profile's ports, or a built-in list of WARP ports | The only ports tried, on random addresses and on endpoints that worked before. |
 | `cidrs` | list of prefixes | Cloudflare's WARP ranges | Ranges to pick random addresses from. |
 | `max_rtt` | duration | `1s` | Slowest handshake accepted. |
 | `timeout` | duration | `2s` | How long one probe waits for an answer. |
 | `count` | number | `64` | Most endpoints tried in one round of a scan. Known endpoints are always tried. |
-| `concurrency` | number | `8` on Android and iOS, `32` elsewhere | Probes run at once. All the scans of the process together run at most 32 (phones) or 128 (desktops). |
+| `concurrency` | number | `8` on Android and iOS, `32` elsewhere | Probes run at once. MASQUE: `4` for all the outbounds together, unless set. All the scans of the process together run at most 32 (phones) or 128 (desktops). |
 | `search_noise` | bool | `false` | Also look for noise that gets through. See below. |
 | `noise_presets` | list of strings | all presets | The presets `search_noise` tries, in order. |
 | `search_timeout` | duration | `1m` | How long a search goes on, round after round, before it gives up and offers a deep search. A deep search has no limit or a long one: below zero, a deep search from the start; above `3m`, a deep one with that limit. |

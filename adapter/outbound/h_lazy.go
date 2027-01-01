@@ -10,8 +10,10 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
@@ -37,6 +39,10 @@ var lazyLinger = 30 * time.Second
 // are the same, and so is the error, at every connection in between.
 var lazyRetry = 30 * time.Second
 
+// lazyLogin is how long, at most, the real outbound stays for a login that goes on after the user
+// answered its server.
+var lazyLogin = 2 * time.Minute
+
 func RegisterLazy(registry *Registry) {
 	Register[option.HLazyOptions](registry, C.TypeHLazy, NewLazy)
 }
@@ -54,6 +60,7 @@ var (
 	_ adapter.OutboundWithMultiplex   = (*Lazy)(nil)
 	_ adapter.Endpoint                = (*LazyEndpoint)(nil)
 	_ adapter.HeldLazy                = (*Lazy)(nil)
+	_ adapter.AuthForwarder           = (*Lazy)(nil)
 )
 
 type Lazy struct {
@@ -70,7 +77,7 @@ type Lazy struct {
 
 	loadAccess sync.Mutex // one load or unload at a time
 	access     sync.Mutex
-	parent     context.Context // of the scope the lazy outbound was started in; nil before
+	parent     *adapter.Scope // the lazy outbound was started in it; nil before
 	inner      adapter.Outbound
 	scope      *adapter.Scope // inner's
 	network    []string       // inner's, once it was created
@@ -79,6 +86,8 @@ type Lazy struct {
 	holds      int            // of conns, the holds (Hold)
 	pending    bool           // inner was created by a hold before the box started: it starts with the stand-in
 	idleAt     time.Time      // inner stays until then
+	loginUntil time.Time      // the user answered its server: inner stays while it signs in, at most until then
+	unwanted   bool           // Unload was called, and nothing was dialed since
 	timer      *time.Timer
 	failure    error // why inner could not be created the last time
 	failedAt   time.Time
@@ -101,7 +110,7 @@ func NewLazy(ctx context.Context, router adapter.Router, logger log.ContextLogge
 		logger: logger,
 		kind:   "outbound",
 		create: func(createOptions any) (adapter.Outbound, error) {
-			return registry.CreateOutbound(ctx, router, logger, tag, options.Type, createOptions)
+			return registry.CreateOutbound(lazyContext(ctx, tag), router, logger, tag, options.Type, createOptions)
 		},
 		heldOptions:  options.HeldOptions,
 		tag:          tag,
@@ -109,6 +118,16 @@ func NewLazy(ctx context.Context, router adapter.Router, logger log.ContextLogge
 		options:      options.Options,
 		dependencies: options.Dependencies,
 	}, nil
+}
+
+// lazyContext is the context of the real outbound, with its tag as the box gives it to an outbound
+// that is not lazy. That is close to 1 KB, so it is made when it is needed: a profile of 1,500
+// proxies at rest kept 1.3 MB of them.
+func lazyContext(ctx context.Context, tag string) context.Context {
+	if tag == "" {
+		return ctx
+	}
+	return adapter.WithContext(ctx, &adapter.InboundContext{Outbound: tag})
 }
 
 // NewLazyEndpoint is the stand-in of a lazy endpoint, created by the endpoint registry.
@@ -202,12 +221,59 @@ func (l *Lazy) StatusError() error {
 	return failure
 }
 
+// AuthEndpoint is the real outbound when there is one and its server can ask the user for a code.
+func (l *Lazy) AuthEndpoint() (adapter.VPNAuthEndpoint, func()) {
+	inner, release := l.use()
+	if inner == nil {
+		return nil, func() {}
+	}
+	endpoint, canAsk := inner.(adapter.VPNAuthEndpoint)
+	if !canAsk {
+		release()
+		return nil, func() {}
+	}
+	return &lazyAuthEndpoint{VPNAuthEndpoint: endpoint, lazy: l}, release
+}
+
+// lazyAuthEndpoint is the real outbound, for the user's answer: the login goes on after it with nothing
+// pending, and with the last dial long ago, so the lazy outbound has to know of it to stay (signingIn).
+type lazyAuthEndpoint struct {
+	adapter.VPNAuthEndpoint
+	lazy *Lazy
+}
+
+func (e *lazyAuthEndpoint) CompleteAuthChallenge(challengeID string, response adapter.VPNAuthResponse) error {
+	if err := e.VPNAuthEndpoint.CompleteAuthChallenge(challengeID, response); err != nil {
+		return err
+	}
+	e.lazy.access.Lock()
+	e.lazy.loginUntil = time.Now().Add(lazyLogin)
+	e.lazy.access.Unlock()
+	return nil
+}
+
+// signingInLocked reports a login that goes on after the user's answer. Once it ended, with a tunnel or an
+// error, the real outbound stays as after a connection: for the first one, or for the app to read
+// the error. access must be held.
+func (l *Lazy) signingInLocked() bool {
+	if l.loginUntil.IsZero() {
+		return false
+	}
+	endpoint, canAsk := l.inner.(adapter.VPNAuthEndpoint)
+	if canAsk && time.Now().Before(l.loginUntil) && endpoint.VPNStatus().State() == adapter.VPNStateConnecting {
+		return true
+	}
+	l.loginUntil = time.Time{}
+	l.idleAt = time.Now().Add(lazyLinger)
+	return false
+}
+
 func (l *Lazy) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	l.access.Lock()
 	if stage == adapter.StartStateInitialize {
-		l.parent = scope.Context()
+		l.parent = scope
 		if l.pending {
-			l.scope = adapter.NewScope(l.parent, l.logger)
+			l.scope = adapter.NewScope(scope.Context(), l.logger)
 		}
 	}
 	inner, innerScope, pending := l.inner, l.scope, l.pending
@@ -297,7 +363,10 @@ func (l *Lazy) Close() error {
 	inner, scope := l.inner, l.scope
 	l.inner, l.scope = nil, nil
 	l.access.Unlock()
-	if inner == nil || scope == nil { // held, created, and the box never started
+	if inner != nil && scope == nil { // held, created, and the box never started
+		return common.Close(inner)
+	}
+	if inner == nil {
 		return nil
 	}
 	return scope.Close()
@@ -317,12 +386,13 @@ func (l *Lazy) Acquire() func() {
 	return func() { once.Do(func() { l.release(false) }) }
 }
 
-// Unload closes the real outbound unless a connection is open through it. A dial or a test
+// Unload closes the real outbound, at once or when the last connection through it closes. A dial or a test
 // still under way does not hold it: one that hangs on a dead server would keep the outbound for
 // good, and closing the outbound is what ends it.
 func (l *Lazy) Unload() {
 	l.access.Lock()
-	l.idleAt = time.Time{}
+	l.idleAt, l.loginUntil = time.Time{}, time.Time{}
+	l.unwanted = true
 	l.access.Unlock()
 	l.unload(true)
 }
@@ -412,6 +482,7 @@ func (l *Lazy) acquire() (adapter.Outbound, error) {
 		return nil, E.New("outbound closed")
 	}
 	l.users++ // first, so that it is not unloaded from here on
+	l.unwanted = false
 	inner := l.inner
 	l.access.Unlock()
 	if inner != nil {
@@ -452,7 +523,7 @@ func (l *Lazy) loadLocked() (adapter.Outbound, error) {
 		return nil, failure
 	}
 	name := l.kind + "/" + l.typ + "[" + l.tag + "]"
-	scope := adapter.NewScope(parent, l.logger)
+	scope := adapter.NewScope(parent.Context(), l.logger)
 	created, err := l.create(l.options)
 	if err == nil {
 		if lifecycle, isLifecycle := adapter.AsLifecycle(created); isLifecycle {
@@ -493,7 +564,7 @@ func (l *Lazy) release(linger bool) {
 		l.access.Unlock()
 		return
 	}
-	if linger {
+	if linger && !l.unwanted {
 		l.idleAt = time.Now().Add(lazyLinger)
 	}
 	wait := time.Until(l.idleAt)
@@ -531,8 +602,10 @@ func (l *Lazy) unload(now bool) {
 		return
 	}
 	// still registering or searching (WARP): closing it would start that over, so it stays
-	// until it is through, or until it is unloaded on purpose (keep top puts it to rest)
-	if !now && adapter.IsWarming(l.inner.Status()) {
+	// until it is through, or until it is unloaded on purpose (keep top puts it to rest). So does
+	// one whose server waits for the user's answer, or signs in with it: a new login would send
+	// another code
+	if !now && (adapter.IsWarming(l.inner.Status()) || adapter.PendingAuthChallenge(l.inner) != nil || l.signingInLocked()) {
 		l.armLocked(lazyLinger)
 		l.access.Unlock()
 		return
@@ -598,4 +671,27 @@ func (c *lazyPacketConn) WriterReplaceable() bool {
 
 func (c *lazyPacketConn) Upstream() any {
 	return c.NetPacketConn
+}
+
+// DeriveOutbound is the real outbound's, for a reference with parameters ({"tag": ..., "peer": ...}): the
+// real one is created for it and stays, as the derived outbound goes through it.
+func (l *Lazy) DeriveOutbound(parameters json.RawMessage) (adapter.Outbound, error) {
+	inner, release, err := l.Hold()
+	if err != nil {
+		return nil, err
+	}
+	provider, supported := inner.(adapter.ParameterizedOutbound)
+	if !supported {
+		release()
+		return nil, E.New(l.kind, "/", l.typ, "[", l.tag, "] does not support parameters")
+	}
+	derived, err := provider.DeriveOutbound(parameters)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	if derived == inner { // the parameters name what the outbound is anyway: the stand-in's own tag
+		return l, nil
+	}
+	return derived, nil
 }

@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/bufio/deadline"
@@ -34,12 +35,16 @@ type detourResolution struct {
 	err      error
 }
 
-func NewDetour(outboundManager adapter.OutboundManager, detour string, disableEmptyDirectCheck bool) N.Dialer {
-	return &DetourDialer{
+func NewDetour(outboundManager adapter.OutboundManager, reference option.OutboundReference, disableEmptyDirectCheck bool) (N.Dialer, error) {
+	dialer := &DetourDialer{
 		outboundManager:         outboundManager,
-		detour:                  detour,
 		disableEmptyDirectCheck: disableEmptyDirectCheck,
 	}
+	err := outboundManager.BindReference(reference, &dialer.detour)
+	if err != nil {
+		return nil, err
+	}
+	return dialer, nil
 }
 
 func NewDefaultOutboundDetour(outboundManager adapter.OutboundManager) N.Dialer {
@@ -95,6 +100,7 @@ func (d *DetourDialer) DialContext(ctx context.Context, network string, destinat
 	if err != nil {
 		return nil, err
 	}
+	defer beginDetourDial(ctx)() //H
 	conn, err := dialer.DialContext(ctx, network, destination)
 	//H: a read deadline that works, as the router gives it: QUIC stops its reading with one, and a
 	// proxy's UDP over a stream has none, so a cancelled dial or a close never ended
@@ -109,6 +115,7 @@ func (d *DetourDialer) ListenPacket(ctx context.Context, destination M.Socksaddr
 	if err != nil {
 		return nil, err
 	}
+	defer beginDetourDial(ctx)() //H
 	conn, err := dialer.ListenPacket(ctx, destination)
 	if err == nil && deadline.NeedAdditionalReadDeadline(conn) { //H: see DialContext
 		conn = deadline.NewPacketConn(bufio.NewPacketConn(conn))

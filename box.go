@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic" //H
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -15,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/common/certificate"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/httpclient"
+	"github.com/sagernet/sing-box/common/leakcheck"
 	"github.com/sagernet/sing-box/common/monitoring"
 	"github.com/sagernet/sing-box/common/netns"
 	"github.com/sagernet/sing-box/common/taskmonitor"
@@ -65,7 +67,9 @@ type Box struct {
 	ntpService          *ntp.Service
 	scope               *adapter.Scope
 	runningOptions      option.Options // H: base of a hot reload
+	halfReloaded        bool           // H: see errHalfReloaded
 	reloadAccess        sync.Mutex     // H
+	released            atomic.Bool    // H: closed, see hRelease
 }
 
 type Options struct {
@@ -221,6 +225,8 @@ func New(options Options) (*Box, error) {
 	dnsTransportManager := dns.NewTransportManager(dnsTransportRegistry, outboundManager, dnsOptions.Final)
 	serviceManager := boxService.NewManager(serviceRegistry)
 	certificateProviderManager := boxCertificate.NewManager(certificateProviderRegistry)
+	created := false                                                              //H
+	defer func() { hCloseUncreated(created, outboundManager, endpointManager) }() //H
 	service.MustRegister[adapter.EndpointManager](ctx, endpointManager)
 	service.MustRegister[adapter.InboundManager](ctx, inboundManager)
 	service.MustRegister[adapter.OutboundManager](ctx, outboundManager)
@@ -240,6 +246,21 @@ func New(options Options) (*Box, error) {
 		return nil, E.Cause(err, "initialize network manager")
 	}
 	service.MustRegister[adapter.NetworkManager](ctx, networkManager)
+	for _, detour := range []option.OutboundReference{
+		common.PtrValueOrDefault(routeOptions.GeoIP).DownloadDetour,
+		common.PtrValueOrDefault(routeOptions.Geosite).DownloadDetour,
+	} {
+		err = outboundManager.BindReference(detour, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, client := range options.HTTPClients {
+		err = outboundManager.BindReference(client.Detour, nil)
+		if err != nil {
+			return nil, E.Cause(err, "http_client[", client.Tag, "]")
+		}
+	}
 	// Must register after ConnectionManager: the Apple HTTP engine's proxy bridge reads it from the context when Manager.Start resolves the default client.
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
@@ -395,14 +416,14 @@ func New(options Options) (*Box, error) {
 			tag = F.ToString(i)
 		}
 		outboundCtx := ctx
-		if tag != "" {
+		createType, createOptions := lazyOutbound(ctx, outboundOptions) //H: a lazy outbound is created as its stand-in
+		if tag != "" && createType != C.TypeHLazy {                     //H: a stand-in adds it when it creates the real one
 			// TODO: remove this
 			outboundCtx = adapter.WithContext(outboundCtx, &adapter.InboundContext{
 				Outbound: tag,
 			})
 		}
 		outboundLogger := logFactory.NewLogger(F.ToString("outbound/", outboundOptions.Type, "[", tag, "]"))
-		createType, createOptions := lazyOutbound(ctx, outboundOptions) //H: a lazy outbound is created as its stand-in
 		err = outboundManager.Create(
 			outboundCtx,
 			router,
@@ -559,6 +580,7 @@ func New(options Options) (*Box, error) {
 	if err != nil {
 		return nil, E.Cause(err, "initialize router")
 	}
+	created = true //H
 	return &Box{
 		ctx:                 ctx,
 		network:             networkManager,
@@ -750,6 +772,12 @@ func (s *Box) start() error {
 }
 
 func (s *Box) Close() error {
+	if check := service.PtrFromContext[leakcheck.Check](s.scope.Context()); check != nil {
+		stop := check.WatchClose()
+		defer stop()
+	}
+	defer s.hRelease()        //H
+	defer s.hCloseUnstarted() //H
 	return s.scope.Close()
 }
 

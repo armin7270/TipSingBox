@@ -56,7 +56,7 @@ func NewMASQUEClient(ctx context.Context, logger logger.ContextLogger, serverNam
 	}
 	verifyPeerCertificate := func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
-			return nil
+			return E.New("remote endpoint sent no certificate") //H: it passed the pin
 		}
 		cert, err := x509.ParseCertificate(rawCerts[0])
 		if err != nil {
@@ -102,6 +102,12 @@ func NewMASQUEClient(ctx context.Context, logger logger.ContextLogger, serverNam
 			}
 		}
 	}
+	if fingerprint := options.TLSFingerprint(); fingerprint != "" { //H
+		var err error                                                                                                                                //H
+		if config, err = newMASQUEUTLSClient(ctx, logger, config, clientHello, fingerprint, options.ECH != nil && options.ECH.Enabled); err != nil { //H
+			return nil, err //H
+		} //H
+	} //H
 	if options.KernelRx || options.KernelTx {
 		if !C.IsLinux {
 			return nil, E.New("kTLS is only supported on Linux")

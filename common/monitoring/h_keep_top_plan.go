@@ -31,10 +31,13 @@ func pingTimedOut(delay int32) bool { return delay >= maxPing }
 
 // topPing is what keep top knows of an outbound's ping.
 type topPing struct {
-	Delay   int32  // the last result: a ping, or timeoutPing; 0 for none
-	Time    int64  // when, in unix seconds
-	Good    int32  // the last ping that answered, if any did
-	Country string // where the proxy is (proxyCountry), when known
+	Delay   int32    // the last result: a ping, or timeoutPing; 0 for none
+	Time    int64    // when, in unix seconds
+	Good    int32    // the last ping that answered, if any did
+	Country string   // where the proxy is (proxyCountry), when known
+	Place   topPlace // whether its server is there too, when known
+	// placedAt is when a lookup last told Country or Place after the test; zero when none did
+	placedAt time.Time
 	// pick is the pick this result is of; 0 for one of a previous run, or of an outbound that
 	// was replaced since: such a result orders the tests and decides nothing.
 	pick uint64
@@ -68,11 +71,18 @@ const (
 	previousMaxAge = 24 * time.Hour
 )
 
-// testOrder is the order to test tags in, as the cycles do (cycleOrder): the ones that answered
+// lastPing is what testOrder needs of an outbound's last test.
+func lastPing(history *adapter.URLTestHistory) *topPing {
+	return &topPing{Delay: int32(history.Delay), Good: int32(history.LastGood)}
+}
+
+// testOrder is the order to test tags in, for keep top and the cycles: the ones that answered
 // the last time, fastest first, with the ones never tested taking every other place among them,
-// then the ones that failed. Of those, the ones that answered before come first, fastest first:
-// after a while without network every proxy has failed, and the ones that worked are still the
-// ones to try. Ties keep the config's order.
+// then the ones that failed. With 10, 12 and 15 ms, a failed one and four untested: 10, new, 12,
+// new, 15, new, new, failed. The fastest of the last run are tested first, and a large
+// subscription's new members do not wait for all of them, nor for a cycle of timeouts. Of
+// the failed, the ones that answered before come first, fastest first: after a while without
+// network every proxy has failed, and the ones that worked are still the ones to try. Ties keep the config's order.
 func testOrder(tags []string, pings map[string]*topPing) []string {
 	var answered, untested, failed []string
 	for _, tag := range tags {
@@ -109,18 +119,18 @@ func testOrder(tags []string, pings map[string]*topPing) []string {
 
 // topPlanInput is what a stage is decided from.
 type topPlanInput struct {
-	tags      []string            // the outbounds keep top manages, in the config's order
-	pings     map[string]*topPing // what is known of them
-	pick      uint64              // the pick under way: a ping of it needs no other test
-	count     int                 // how many to keep
-	batch     int                 // how many to test in a stage; 0 or less for all that are left
-	countries []string            // keep_top.countries
-	quick     bool                // keep_top.quick
-	pinned    []string            // the ones a selector has selected: always in use
-	loading   []string            // the batch of the stage before: what it still tests stays
-	fill      bool                // the pick ends once count answer (h_keep_top_refill.go)
-	retry     time.Duration       // a refresh pick: a result older than this, of one that answered, is tested again (topPing.hint)
-	now       time.Time
+	tags    []string            // the outbounds keep top manages, in the config's order
+	pings   map[string]*topPing // what is known of them
+	pick    uint64              // the pick under way: a ping of it needs no other test
+	count   int                 // how many to keep
+	batch   int                 // how many to test in a stage; 0 or less for all that are left
+	places  topPlaces           // keep_top.countries and keep_top.same_country
+	quick   bool                // keep_top.quick
+	pinned  []string            // the ones a selector has selected: always in use
+	loading []string            // the batch of the stage before: what it still tests stays
+	fill    bool                // the pick ends once count answer (h_keep_top_refill.go)
+	retry   time.Duration       // a refresh pick: a result older than this, of one that answered, is tested again (topPing.hint)
+	now     time.Time
 	// firstFound: the pick ends once firstFoundCount answer, at least count (keep_top.first_found)
 	firstFound bool
 	// firstFoundCount: keep_top.first_found_count; count when below it
@@ -151,26 +161,21 @@ type topPlan struct {
 // quick, once the ones left were slower the last time (pickTopEarly), or, with fill, once count
 // answered, or, with firstFound, once firstFoundTarget answered.
 func planKeepTop(in topPlanInput) topPlan {
-	known := make(map[string]*topPing, len(in.tags))
-	var best, left []string
+	// a stage is planned after every test, of a profile of a thousand and more: nothing here is
+	// copied for each outbound but its place in left
+	known := in.pings
+	var best []string
+	left := make([]string, 0, len(in.tags))
 	for _, tag := range in.tags {
 		ping := in.pings[tag]
-		country := proxyCountry(tag, nil)
-		if ping != nil && ping.Country != "" {
-			country = ping.Country
-		}
 		if ping != nil && ping.pick == in.pick && in.pick != 0 {
-			if pingAlive(ping.Delay) && !outsideCountries(in.countries, country, true) {
-				known[tag] = ping
+			if pingAlive(ping.Delay) && !in.places.leavesOut(tag, ping, true, in.now) {
 				best = append(best, tag)
 			}
 			continue
 		}
-		if outsideCountries(in.countries, country, false) {
+		if in.places.leavesOut(tag, ping, false, in.now) {
 			continue
-		}
-		if ping != nil {
-			known[tag] = ping
 		}
 		left = append(left, tag)
 	}
@@ -360,12 +365,17 @@ func proxyCountry(tag string, history *adapter.URLTestHistory) string {
 	if history != nil && history.IpInfo != nil && len(history.IpInfo.CountryCode) == 2 {
 		return strings.ToUpper(history.IpInfo.CountryCode)
 	}
-	runes := []rune(tag)
-	regional := func(r rune) bool { return r >= 0x1F1E6 && r <= 0x1F1FF }
-	for i := 0; i+1 < len(runes); i++ {
-		if regional(runes[i]) && regional(runes[i+1]) {
-			return string([]rune{runes[i] - 0x1F1E6 + 'A', runes[i+1] - 0x1F1E6 + 'A'})
+	const first = rune(0x1F1E6) // the regional indicator A: two of them are a flag
+	var previous rune
+	for _, r := range tag {
+		if r < first || r > first+25 {
+			previous = 0
+			continue
 		}
+		if previous != 0 {
+			return string([]byte{byte(previous-first) + 'A', byte(r-first) + 'A'})
+		}
+		previous = r
 	}
 	return ""
 }
