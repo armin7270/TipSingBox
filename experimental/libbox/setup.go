@@ -66,6 +66,9 @@ type SetupOptions struct {
 }
 
 func applySetupOptions(options SetupOptions) {
+	if sBasePath != options.BasePath || sWorkingPath != options.WorkingPath {
+		invalidateLeakReports()
+	}
 	sBasePath = options.BasePath
 	sWorkingPath = options.WorkingPath
 	sTempPath = options.TempPath
@@ -103,11 +106,11 @@ func applyOOMOptions(enabled bool, disabled bool, limit int64) {
 	sOOMMemoryLimit = limit
 	if sOOMKillerEnabled {
 		if sOOMMemoryLimit == 0 && C.IsIos {
-			sOOMMemoryLimit = oomkiller.DefaultAppleNetworkExtensionMemoryLimit
+			sOOMMemoryLimit = int64(oomkiller.NetworkExtensionMemoryLimit()) //H
 			debug.SetGCPercent(oomkiller.DefaultAppleNetworkExtensionGCPercent)
 		}
 		if sOOMMemoryLimit > 0 {
-			debug.SetMemoryLimit(int64(oomkiller.RuntimeMemoryLimit(uint64(sOOMMemoryLimit))))
+			oomkiller.SetRuntimeMemoryLimit(uint64(sOOMMemoryLimit)) //H
 		} else {
 			debug.SetMemoryLimit(math.MaxInt64)
 		}

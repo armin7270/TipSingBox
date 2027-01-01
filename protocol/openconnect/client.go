@@ -67,6 +67,9 @@ type Endpoint struct {
 	statusUpdated      chan struct{}
 	terminalError      string
 	hotpCounter        atomic.Uint64
+	tracker            adapter.StatusTracker //H
+	answered           atomic.Bool           //H: the user gave a code in this login, see challengeError
+	answerAccess       sync.Mutex            //H: one answer at a time
 }
 
 type clientState struct {
@@ -121,7 +124,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		cancelLoop:      cancelLoop,
 		dnsRouter:       service.FromContext[adapter.DNSRouter](ctx),
 		outboundManager: service.FromContext[adapter.OutboundManager](ctx),
-		detour:          options.Detour,
+		detour:          options.Detour.Tag,
 		statusUpdated:   make(chan struct{}),
 		onDemand:        options.OnDemand,
 	}
@@ -205,6 +208,10 @@ func (e *Endpoint) buildClientOptions(options option.OpenConnectEndpointOptions,
 	var tlsConfig *tls.Config
 	if options.TLS.Insecure {
 		tlsConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	tlsConfig, err := pinnedTLSConfig(tlsConfig, options.TLS.PeerFingerprint) //H: in place of PeerFingerprints below
+	if err != nil {
+		return openconnect.ClientOptions{}, err
 	}
 	certificateAuthority, err := materialSource("tls.certificate_authority", options.TLS.CertificateAuthority, options.TLS.CertificateAuthorityPath)
 	if err != nil {
@@ -303,6 +310,7 @@ func (e *Endpoint) buildClientOptions(options option.OpenConnectEndpointOptions,
 		Password:                       options.Password,
 		AuthGroup:                      options.AuthGroup,
 		Cookie:                         options.Cookie,
+		CamouflageSecret:               options.CamouflageSecret, //H
 		Token:                          tokenOptions,
 		ReportedOS:                     options.ReportedOS,
 		UserAgent:                      options.UserAgent,
@@ -333,7 +341,6 @@ func (e *Endpoint) buildClientOptions(options option.OpenConnectEndpointOptions,
 		TLSConfig: openconnect.ClientTLSOptions{
 			Config:               tlsConfig,
 			ServerName:           options.TLS.ServerName,
-			PeerFingerprints:     options.TLS.PeerFingerprint,
 			SystemTrustDisabled:  options.TLS.SystemTrustDisabled,
 			CertificateAuthority: certificateAuthority,
 			Certificate:          clientCertificate,
@@ -345,7 +352,7 @@ func (e *Endpoint) buildClientOptions(options option.OpenConnectEndpointOptions,
 		},
 		FormEntries:           formEntries,
 		Dialer:                outboundDialer,
-		ProxiedDialer:         options.Detour != "",
+		ProxiedDialer:         options.Detour.Tag != "",
 		Logger:                e.logger,
 		OnTunnelConfiguration: e.handleTunnelConfiguration,
 	}, nil
@@ -406,6 +413,7 @@ func (e *Endpoint) handleTunnelConfiguration(event openconnect.TunnelConfigurati
 	if dnsTransport != nil {
 		dnsTransport.updateConfiguration(configuration)
 	}
+	e.tunnelReady(event.Reason) //H
 	return nil
 }
 
@@ -499,7 +507,6 @@ func (e *Endpoint) readLoop(ctx context.Context) {
 			return
 		}
 		err = e.device.WriteInboundBuffers(packetBuffers)
-		buf.ReleaseMulti(packetBuffers)
 		if err != nil {
 			if E.IsCanceled(err) || ctx.Err() != nil {
 				return

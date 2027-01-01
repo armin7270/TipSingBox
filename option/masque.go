@@ -33,9 +33,10 @@ type _MASQUEClientEndpointOptions struct {
 	Version                 int                              `json:"version,omitempty" enum:"0,1,2,3"`
 	DisableVersionFallback  bool                             `json:"disable_version_fallback,omitempty"`
 	HTTP2ConnectMode        string                           `json:"http2_connect_mode,omitempty" enum:"extended,plain"`
-	CapsuleIncludeContextID *bool                            `json:"capsule_include_context_id,omitempty"`
+	DisableCapsuleContextID bool                             `json:"disable_capsule_context_id,omitempty"`
+	CapsuleIncludeContextID *bool                            `json:"capsule_include_context_id,omitempty"` //H: its name, inverted, until 1.15.0-beta.5; see OmitsCapsuleContextID
 	Address                 badoption.Listable[netip.Prefix] `json:"address,omitempty"`
-	AdvertiseRoutes         []netip.Prefix                   `json:"advertise_routes,omitempty"`
+	AdvertiseRoutes         badoption.Listable[netip.Prefix] `json:"advertise_routes,omitempty"`
 	UDPTimeout              badoption.Duration               `json:"udp_timeout,omitempty"`
 	OnDemand                bool                             `json:"on_demand,omitempty"`
 	HTTPClientTransportOptions
@@ -75,15 +76,26 @@ func (o MASQUEClientEndpointOptions) DescribeSchema(builder schema.Builder) (*sc
 	return node, nil
 }
 
+type MASQUEServerUser struct {
+	VPNServerUser
+	AllowedRoutes badoption.Listable[netip.Prefix] `json:"allowed_routes,omitempty"`
+	// PublicKey is the P-256 key of the client's device, base64 (DER) or PEM, in place of a password: the client //H
+	// shows in the TLS handshake that it has the private key. See h_masque_server.go. //H
+	PublicKey string `json:"public_key,omitempty"` //H
+}
+
 type _MASQUEServerEndpointOptions struct {
 	ListenOptions
 	MASQUEEndpointOptions
-	Users   []VPNServerUser         `json:"users,omitempty"`
+	Users   []MASQUEServerUser      `json:"users,omitempty"`
 	Version badoption.Listable[int] `json:"version,omitempty" enum:"1,2,3"`
+	// PrivateKey is the P-256 key the server is known by, base64 (DER) or PEM: a certificate is made from it //H
+	// when tls has none, and the clients pin the key. //H
+	PrivateKey string `json:"private_key,omitempty"` //H
 	InboundTLSOptionsContainer
 	Path            string                           `json:"path,omitempty"`
 	Address         badoption.Listable[netip.Prefix] `json:"address"`
-	AdvertiseRoutes []netip.Prefix                   `json:"advertise_routes,omitempty"`
+	AdvertiseRoutes badoption.Listable[netip.Prefix] `json:"advertise_routes,omitempty"`
 	HTTP2Options    HTTP2Options                     `json:"-"`
 	HTTP3Options    QUICOptions                      `json:"-"`
 }
@@ -102,6 +114,7 @@ func (o MASQUEServerEndpointOptions) MarshalJSON() ([]byte, error) {
 }
 
 func (o *MASQUEServerEndpointOptions) UnmarshalJSONContext(ctx context.Context, content []byte) error {
+	content = renameMASQUEServer(content) //H
 	err := json.UnmarshalContext(ctx, content, (*_MASQUEServerEndpointOptions)(o))
 	if err != nil {
 		return err

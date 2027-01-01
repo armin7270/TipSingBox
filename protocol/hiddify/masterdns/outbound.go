@@ -19,8 +19,6 @@ import (
 
 	mdns "masterdnsvpn-go/lib"
 
-	mDNS "github.com/miekg/dns"
-
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
@@ -133,7 +131,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if len(options.Resolvers) == 0 {
 		return nil, E.New("resolvers is required: at least one DNS resolver, such as 8.8.8.8")
 	}
-	if !options.SmartPool.IsEnabled() {
+	smartPool := usePool(options)
+	if !smartPool {
 		if dnspool.HasAuto(options.Resolvers) {
 			return nil, E.New("resolvers \"auto\" (the built-in list) needs smart_pool: true, the MasterDnsVPN client cannot test thousands of resolvers itself")
 		}
@@ -144,7 +143,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}
 	var candidates []dnspool.Candidate
-	if options.SmartPool.IsEnabled() {
+	if smartPool {
 		candidates = dnspool.ExpandWith(options.Resolvers, options.SmartPool.DiscoveryOptions())
 		for _, candidate := range candidates {
 			if candidate.Auto {
@@ -155,18 +154,20 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			}
 		}
 	}
-	if options.PreTestDomain == "" {
-		options.PreTestDomain = "www.google.com"
-	}
-	if options.PreTestRecordType == "" {
-		options.PreTestRecordType = "a"
-	}
 	encryption, err := mdns.ParseEncryptionMethod(options.Encryption)
 	if err != nil {
 		return nil, E.Cause(err, "encryption")
 	}
 	if encryption != mdns.EncryptionNone && options.Key == "" {
 		return nil, E.New("key is required: the server's encryption key (encrypt_key.txt)")
+	}
+	var base32Names bool
+	switch strings.ToLower(options.NameEncoding) {
+	case "", "base36":
+	case "base32":
+		base32Names = true
+	default:
+		return nil, E.New("name_encoding must be base36 or base32, not ", strconv.Quote(options.NameEncoding))
 	}
 	balancing, err := parseBalancing(options.Balancing)
 	if err != nil {
@@ -188,8 +189,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	socketControl, _ := defaultDialer.UDPListenerControl()
-	if options.Detour != "" {
+	socketControl := defaultDialer.UDPListenerControl()
+	if options.Detour.Tag != "" {
 		logger.Warn("masterdns: detour is not supported, the DNS queries go out directly")
 	}
 
@@ -205,12 +206,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 
 	resolvers := []string(options.Resolvers)
-	if options.SmartPool.IsEnabled() {
-		dial, err := dnspool.DialFunc(ctx, options.DialerOptions)
+	if smartPool {
+		poolOptions := dnspool.PoolOptionsFrom(options.SmartPool)
+		dial, err := dnspool.DialFunc(ctx, options.DialerOptions, poolOptions.QueriesPerSocket)
 		if err != nil {
 			return nil, err
 		}
-		poolOptions := dnspool.PoolOptionsFrom(options.SmartPool)
 		if poolOptions.Duplicate == 0 {
 			// behind the pool the client sees one resolver and cannot send a packet over
 			// several: the pool does it, over resolvers without a rate limit
@@ -234,6 +235,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		EncryptionMethod: encryption,
 		EncryptionKey:    options.Key,
 		Mode:             options.Mode,
+		Base32Names:      base32Names,
 		LogLevel:         options.LogLevel,
 		Log:              out.logLine,
 		SocketControl:    controlFunc(socketControl),
@@ -388,16 +390,14 @@ func (h *Outbound) PostStart() error {
 func (h *Outbound) fillPool(ctx context.Context) {
 	history := dnspool.LoadHistory(h.cache, poolHistoryKey)
 	history.Sort(h.candidates)
-	qtype := dnspool.QueryType(h.options.PreTestRecordType)
 	discovery := h.options.SmartPool.DiscoveryOptions()
 	h.pool.Fill(ctx, h.logger, dnspool.FillOptions{
 		Candidates: h.candidates,
-		Probe: func(ctx context.Context, address string) error {
-			response, err := dnspool.Probe(ctx, h.logger, address, h.options.PreTestDomain, qtype, h.options.DialerOptions)
-			if err := dnspool.CheckAnswer(address, response, err); err != nil {
+		Probe: func(ctx context.Context, candidate dnspool.Candidate) error {
+			if err := dnspool.PreTest(ctx, h.logger, candidate, h.options.PreTestDomain, h.options.PreTestRecordType, h.options.DialerOptions); err != nil {
 				return err
 			}
-			return h.probeTunnel(ctx, address)
+			return h.probeTunnel(ctx, candidate.Address)
 		},
 		Want:        orDefault(discovery.Want, poolMaxResolvers),
 		Concurrency: orDefault(discovery.Concurrency, poolProbeConcurrency),
@@ -420,19 +420,7 @@ func (h *Outbound) probeTunnel(ctx context.Context, address string) error {
 		return E.Cause(err, "tunnel probe")
 	}
 	for _, probe := range probes {
-		query := new(mDNS.Msg)
-		if err := query.Unpack(probe.Query); err != nil {
-			return E.Cause(err, "tunnel ", probe.Name, " probe")
-		}
-		response, err := dnspool.Exchange(ctx, h.logger, address, query, h.options.DialerOptions)
-		if err != nil {
-			return E.Cause(err, "tunnel ", probe.Name, " probe")
-		}
-		packed, err := response.Pack()
-		if err != nil {
-			return E.Cause(err, "tunnel ", probe.Name, " probe")
-		}
-		if err := probe.Check(packed); err != nil {
+		if err := dnspool.TunnelProbe(ctx, h.logger, address, [][]byte{probe.Query}, probe.Check, h.options.DialerOptions); err != nil {
 			return E.Cause(err, "tunnel ", probe.Name, " probe")
 		}
 	}

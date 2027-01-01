@@ -15,6 +15,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/logger"
@@ -28,7 +29,10 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.DnsttOptions](registry, C.TypeDNSTT, NewOutbound)
 }
 
-var _ adapter.Outbound = (*Outbound)(nil)
+var (
+	_ adapter.Outbound                = (*Outbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+)
 
 type Outbound struct {
 	outbound.Adapter
@@ -37,7 +41,9 @@ type Outbound struct {
 	ctx       context.Context // canceled by Close, which ends the resolver tests
 	cancel    context.CancelFunc
 
-	candidateResolvers []ResolverS
+	candidateResolvers []dnspool.Candidate
+	testSlots          chan struct{} // the tunnels made for a test at once
+	dialerControl      control.Func  // of the resolver sockets VayDNS opens itself
 	resolvers          []dnstt.Resolver
 	tunnels            []*tunnelSlot // single_resolver: one for each resolver, made at its first use
 	shared             tunnelSlot    // the tunnel over all the resolvers
@@ -61,6 +67,10 @@ func (c *Outbound) PreStart() error {
 }
 
 func (h *Outbound) PostStart() error {
+	if h.pool != nil {
+		go h.fillPool()
+		return nil
+	}
 	go h.testResolvers()
 	return nil
 }
@@ -94,11 +104,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	dialerControl, _ := defaultDialer.UDPListenerControl()
-	for i := range resolvers {
-		resolvers[i].Resolver.DialerControl = dialerControl
-	}
-	if options.Detour != "" {
+	if options.Detour.Tag != "" {
 		logger.Warn("dnstt: detour is not supported, the DNS queries go out directly")
 	}
 	if options.RecordType == "" {
@@ -111,18 +117,15 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.Domain == "" {
 		return nil, E.New("domain is required")
 	}
-	// a key that cannot be read fails the outbound here, with the reason, instead of every
-	// connection
-	if _, err := newTunnelServer(options); err != nil {
+	// a setting that can never work, such as a key that cannot be read, fails the outbound here,
+	// with the reason, instead of every connection
+	tunnel, err := newTunnel(options, poolResolver(options, "127.0.0.1:53"))
+	if err != nil {
 		return nil, err
 	}
-	if options.PreTestRecordType == "" {
-		options.PreTestRecordType = "a"
+	if err = tunnel.Check(); err != nil {
+		return nil, err
 	}
-	if options.PreTestDomain == "" {
-		options.PreTestDomain = "www.google.com"
-	}
-
 	ctx, cancel := context.WithCancel(ctx)
 	out := &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeDNSTT, tag, []string{N.NetworkTCP}, options.DialerOptions),
@@ -131,6 +134,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		logger:  logger,
 
 		candidateResolvers: resolvers,
+		testSlots:          make(chan struct{}, maxTestTunnels),
+		dialerControl:      defaultDialer.UDPListenerControl(),
 		resolvers:          make([]dnstt.Resolver, 0),
 		tunnels:            make([]*tunnelSlot, 0),
 		live:               make(map[*sharedTunnel]struct{}),
@@ -145,12 +150,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return tunnel, nil
 	}
 
-	if options.SmartPool.IsEnabled() {
-		dial, err := dnspool.DialFunc(ctx, options.DialerOptions)
+	if usePool(options, resolvers) {
+		poolOptions := poolOptions(options)
+		dial, err := dnspool.DialFunc(ctx, options.DialerOptions, poolOptions.QueriesPerSocket)
 		if err != nil {
 			return nil, err
 		}
-		poolOptions := dnspool.PoolOptionsFrom(options.SmartPool)
 		// DNSTT's KCP times its retransmissions by the round trip and loses more from a query
 		// held for capacity than from one failed at once: measured on one resolver limited to 30
 		// queries a second, 82 kbps held against 173 failing fast
@@ -161,7 +166,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			return nil, err
 		}
 		out.pool = pool
-		out.resolvers = []dnstt.Resolver{{ResolverType: dnstt.ResolverTypeUDP, ResolverAddr: pool.Addr()}}
+		out.resolvers = []dnstt.Resolver{poolResolver(options, pool.Addr())}
 		out.tunnels = []*tunnelSlot{nil}
 		logger.InfoContext(ctx, "dnstt smart_pool listening on ", pool.Addr())
 	}
@@ -193,6 +198,11 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	return nil, E.New("UoT is not enabled for this outbound")
 }
 
+// InterfaceUpdated has the pool test the resolvers that failed again, on the new network.
+func (h *Outbound) InterfaceUpdated(ctx context.Context) {
+	h.pool.NetworkChanged()
+}
+
 func (c *Outbound) isReady() bool {
 	state, _ := c.ready.get()
 	return state == stateReady
@@ -220,9 +230,7 @@ func (c *Outbound) StatusError() error {
 func (w *Outbound) DisplayType() string {
 	str := C.ProxyDisplayName(w.Type()) // the status is shown on its own
 	if w.isReady() {
-		w.mu.Lock()
-		str += fmt.Sprint(" · ", len(w.resolvers), " resolvers")
-		w.mu.Unlock()
+		str += fmt.Sprint(" · ", w.resolversInUse(), " resolvers")
 	}
 	return str
 }

@@ -113,11 +113,18 @@ type Request struct {
 	// Probe, or TargetProbe when the candidates have server names, probes one candidate.
 	Probe       Probe
 	TargetProbe TargetProbe
+	// Colos, when set, drops the targets that answer from a data center its options do not allow:
+	// they count neither as answers nor as failures.
+	Colos *ColoFilter
 	// Seeds are tried after the known targets and before new ones: targets likely to answer,
 	// such as the addresses a CDN's names resolve to, where most of its ranges are silent.
 	Seeds []Target
 	// Deep runs the scan with options.DeepConcurrency (see Search).
 	Deep bool
+	// Limit, when set, is shared with other scans, which together run at most that many probes at
+	// once; it is the scan's concurrency too. A concurrency set in Options (or, for a deep scan,
+	// deep_concurrency) is the user's choice, and is not held to it; that of a mode is.
+	Limit *ProbeLimit
 	// Enough ends the scan once that many targets answered; 4 when zero.
 	Enough int
 	// EnoughPerSet, when set, counts at most that many answers of each set toward Enough, so a
@@ -187,6 +194,10 @@ func Scan(ctx context.Context, logger logger.ContextLogger, request Request) ([]
 		count = defaultCount
 	}
 	concurrency := options.Concurrency
+	limit := request.Limit
+	if request.Options != nil && (request.Options.Concurrency > 0 || request.Deep && request.Options.DeepConcurrency > 0) {
+		limit = nil
+	}
 	if concurrency <= 0 {
 		concurrency = PlatformDefault(8, 32)
 	}
@@ -196,6 +207,9 @@ func Scan(ctx context.Context, logger logger.ContextLogger, request Request) ([]
 		} else {
 			concurrency *= 2
 		}
+	}
+	if limit != nil {
+		concurrency = min(concurrency, cap(limit.slots))
 	}
 	enough := request.Enough
 	if enough <= 0 {
@@ -222,7 +236,9 @@ func Scan(ctx context.Context, logger logger.ContextLogger, request Request) ([]
 	preferred, last := book.CandidateTargets(request.Network)
 	preferred = append(preferred, request.Seeds...)
 	setOf := map[Target]string{}
-	candidates := candidateList(preferred, last, newExclusion(request.Exclude, options.ExcludeAddresses), func(want int, allowed func(Target) bool) []Target {
+	excluded := newExclusion(request.Exclude, options)
+	excluded.colos = request.Colos
+	candidates := candidateList(preferred, last, excluded, func(want int, allowed func(Target) bool) []Target {
 		return book.draw(request.Network, space, want, allowed, setOf)
 	}, count, request.IPv4, request.IPv6, portRank(options.PortOrder, ports))
 	if len(candidates) == 0 {
@@ -237,6 +253,7 @@ func Scan(ctx context.Context, logger logger.ContextLogger, request Request) ([]
 		results     []Result
 		failed      []Target // recorded when some target answered
 		unreachable [2]bool  // the network cannot reach IPv4, IPv6
+		unwanted    int      // answers from a data center request.Colos does not allow
 		wait        sync.WaitGroup
 	)
 	family := func(target Target) int {
@@ -257,13 +274,19 @@ func Scan(ctx context.Context, logger logger.ContextLogger, request Request) ([]
 				if skip || scanCtx.Err() != nil {
 					continue
 				}
+				// the scan's own limit first: a probe that waits for it holds no slot of the process
+				if !limit.acquire(scanCtx) {
+					continue
+				}
 				if !acquireProbe(scanCtx) {
+					limit.release()
 					continue
 				}
 				probeCtx, probeCancel := context.WithTimeout(scanCtx, timeout)
 				rtt, err := probe(probeCtx, target)
 				probeCancel()
 				releaseProbe()
+				limit.release()
 				now := time.Now()
 				if err != nil {
 					if scanCtx.Err() != nil {
@@ -284,6 +307,16 @@ func Scan(ctx context.Context, logger logger.ContextLogger, request Request) ([]
 					failed = append(failed, target)
 					access.Unlock()
 					logger.DebugContext(ctx, name, ": ", target, " answered in ", rtt, ", too slow")
+					continue
+				}
+				if err := request.Colos.Check(scanCtx, target.AddrPort.Addr()); err != nil {
+					if scanCtx.Err() != nil {
+						continue
+					}
+					access.Lock()
+					unwanted++
+					access.Unlock()
+					logger.DebugContext(ctx, name, ": ", target, " answered in ", rtt, ", but ", err)
 					continue
 				}
 				// the block and the server name got through; the target and its set too, unless
@@ -351,6 +384,9 @@ feed:
 	if len(results) == 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if unwanted > 0 {
+			return nil, E.Cause(ErrUnwantedColo, name, ": ", unwanted, " answers")
 		}
 		return nil, E.New(name, ": nothing answered within ", maxRTT, " (", len(candidates), " candidates)")
 	}

@@ -87,7 +87,7 @@ func hURLTest(t *testing.T, options option.URLTestOutboundOptions, members ...*h
 	manager := &hOutboundManager{outbounds: map[string]adapter.Outbound{}}
 	for _, member := range members {
 		manager.outbounds[member.tag] = member
-		options.Outbounds = append(options.Outbounds, member.tag)
+		options.Outbounds = append(options.Outbounds, option.OutboundReference{Tag: member.tag})
 	}
 	if options.URL == "" && len(options.URLs) == 0 {
 		options.URL = "http://probe.test/generate_204"
@@ -206,6 +206,30 @@ func TestH_URLTestFailover(t *testing.T) {
 	group.group.CheckOutbounds(context.Background(), false)
 	require.Equal(t, "c", hSelected(group), "moved to the fastest when it failed")
 
-	_, err := NewURLTest(context.Background(), nil, log.NewNOPFactory().Logger(), "x", option.URLTestOutboundOptions{Outbounds: []string{"a"}, Mode: "unknown"})
+	_, err := NewURLTest(context.Background(), nil, log.NewNOPFactory().Logger(), "x", option.URLTestOutboundOptions{Outbounds: option.OutboundReferences("a"), Mode: "unknown"})
 	require.Error(t, err)
+}
+
+// A dial that used up the caller's time says nothing about the other members: none is tried with the time over, and
+// none loses its result for it.
+func TestH_URLTestTimeOverIsNotTheNextMembersFault(t *testing.T) {
+	server := hProbeServer(t)
+	a, b := hProbe(t, server, "a", time.Millisecond), hProbe(t, server, "b", 30*time.Millisecond)
+	group := hURLTest(t, option.URLTestOutboundOptions{}, a, b)
+	group.group.CheckOutbounds(context.Background(), false)
+	require.NotNil(t, group.group.historyOf(b, N.NetworkTCP))
+	require.NotNil(t, group.group.historyOf(b, N.NetworkUDP))
+	dials := b.dials.Load()
+	over, cancel := context.WithDeadline(context.Background(), time.Now())
+	defer cancel()
+
+	_, ok := group.group.penaltyFailoverDial(over, N.NetworkTCP, M.ParseSocksaddr("example.com:80"), a, context.DeadlineExceeded)
+	require.False(t, ok)
+	b.dead.Store(true) // as a dial with the time over
+	_, ok = group.group.penaltyFailoverListen(over, M.ParseSocksaddr("192.0.2.1:53"), a, context.DeadlineExceeded)
+	require.False(t, ok)
+	require.Equal(t, dials, b.dials.Load())
+	require.NotNil(t, group.group.historyOf(b, N.NetworkTCP))
+	require.Zero(t, group.group.penaltyOf("b"))
+	require.EqualValues(t, 2, group.group.penaltyOf("a"), "the one that hung is still blamed")
 }

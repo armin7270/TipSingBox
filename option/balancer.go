@@ -35,4 +35,22 @@ type BalancerOutboundOptions struct {
 	// selected one by more than the tolerance before it takes the selection; 0 or 1 is one
 	// measurement. One fast ping on a jittery network does not move the selection. //H
 	SwitchConfirmations int `json:"switch_confirmations,omitempty"` //H
+	// a connection its member did not open within failover_delay, or failed to, is opened through
+	// the next best member as well, and the first of them to open carries it; 0 is off: a
+	// connection has its one member. //H
+	FailoverDelay badoption.Duration `json:"failover_delay,omitempty"` //H
+	// how many members a connection may be opened through with failover_delay, its own included; 3 when 0. //H
+	FailoverMembers int `json:"failover_members,omitempty"` //H
+	// a member that failed this many connections in a row that another member then carried, up to
+	// the destination's answer, and then the test of the sites that failed, is invalid for
+	// failover_rest (10m when 0): new connections go to the others, and its open ones stay. So is one
+	// that lost this many of its last connections, four times as many, now and then. 0 is off. Needs
+	// failover_delay. //H
+	FailoverInvalidAfter int                `json:"failover_invalid_after,omitempty"` //H
+	FailoverRest         badoption.Duration `json:"failover_rest,omitempty"`          //H
+	// a site whose last site_failures connections through its member all failed (not opened, or
+	// not answered) goes through the best other member for site_retry_after (10m when 0) from the last
+	// failure; 0 is off: a site stays with its member while that one answers its tests. //H
+	SiteFailures   int                `json:"site_failures,omitempty"`    //H
+	SiteRetryAfter badoption.Duration `json:"site_retry_after,omitempty"` //H
 }

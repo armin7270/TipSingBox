@@ -31,12 +31,13 @@ func RegisterOutbound(registry *outbound.Registry) {
 // over them by ratio; the bond inbound on the server joins them again.
 type Outbound struct {
 	outbound.Adapter
-	ctx            context.Context
-	logger         logger.ContextLogger
-	outbounds      []adapter.Outbound
-	downloadRatios []uint8
-	uploadRatios   []uint8
-	uotClient      *uot.Client
+	ctx             context.Context
+	logger          logger.ContextLogger
+	outbounds       []adapter.Outbound
+	downloadRatios  []uint8
+	uploadRatios    []uint8
+	uotClient       *uot.Client
+	domainResolvers []string // of the legs
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.BondOutboundOptions) (adapter.Outbound, error) {
@@ -46,11 +47,19 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	var outbounds []adapter.Outbound
 	var downloadRatios, uploadRatios []uint8
+	var domainResolvers []string
+	created := false //H
+	defer func() {   //H
+		if !created { //H
+			closeUnstartedLegs(outbounds) //H
+		} //H
+	}() //H
 	for _, legOptions := range options.Outbounds {
 		count := int(legOptions.Count)
 		if count == 0 {
 			count = 1
 		}
+		domainResolvers = append(domainResolvers, domainResolver(legOptions.Outbound.Options))
 		for range count {
 			leg, err := outboundRegistry.CreateOutbound(ctx, router, logger, legOptions.Outbound.Tag, legOptions.Outbound.Type, legOptions.Outbound.Options)
 			if err != nil {
@@ -74,20 +83,22 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	bond := &Outbound{
-		Adapter:        outbound.NewAdapter(C.TypeBond, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
-		ctx:            ctx,
-		logger:         logger,
-		outbounds:      outbounds,
-		downloadRatios: downloadRatios,
-		uploadRatios:   uploadRatios,
+		Adapter:         outbound.NewAdapter(C.TypeBond, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
+		ctx:             ctx,
+		logger:          logger,
+		outbounds:       outbounds,
+		downloadRatios:  downloadRatios,
+		uploadRatios:    uploadRatios,
+		domainResolvers: domainResolvers,
 	}
+	created = true //H
 	bond.uotClient = &uot.Client{Dialer: bond, Version: uot.Version}
 	return bond, nil
 }
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	for _, leg := range h.outbounds {
-		lifecycle, isLifecycle := leg.(adapter.Lifecycle)
+		lifecycle, isLifecycle := adapter.AsLifecycle(leg) //H: most outbounds have only some of Start and Close
 		if !isLifecycle {
 			continue
 		}

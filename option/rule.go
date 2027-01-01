@@ -143,6 +143,7 @@ type RawDefaultRule struct {
 	IPv6UnavailableVia       string                                                                      `json:"ipv6_unavailable_via,omitempty"` //H: matches an IPv6 destination while this outbound cannot carry IPv6
 	Network                  badoption.Listable[string]                                                  `json:"network,omitempty" enum:"tcp,udp,icmp"`
 	AuthUser                 badoption.Listable[string]                                                  `json:"auth_user,omitempty"`
+	AuthUserRegex            badoption.Listable[string]                                                  `json:"auth_user_regex,omitempty"` //H: part of the name of the inbound user
 	Protocol                 badoption.Listable[string]                                                  `json:"protocol,omitempty" enum:"tls,http,quic,dns,stun,wireguard,tailscale-disco,bittorrent,dtls,ssh,rdp,ntp"`
 	Client                   badoption.Listable[string]                                                  `json:"client,omitempty"`
 	Domain                   badoption.Listable[string]                                                  `json:"domain,omitempty"`
@@ -267,7 +268,7 @@ func unmarshalDefaultRuleContext(ctx context.Context, data []byte, rule *Default
 	if err != nil {
 		return err
 	}
-	if depth > 0 && rawAction == "" && routeOptions == (RouteActionOptions{}) {
+	if depth > 0 && rawAction == "" && reflect.DeepEqual(routeOptions, RouteActionOptions{}) {
 		rule.RuleAction = RuleAction{}
 	}
 	return nil
@@ -291,7 +292,7 @@ func unmarshalLogicalRuleContext(ctx context.Context, data []byte, rule *Logical
 	if err != nil {
 		return err
 	}
-	if depth > 0 && rawAction == "" && routeOptions == (RouteActionOptions{}) {
+	if depth > 0 && rawAction == "" && reflect.DeepEqual(routeOptions, RouteActionOptions{}) {
 		rule.RuleAction = RuleAction{}
 	}
 	return nil

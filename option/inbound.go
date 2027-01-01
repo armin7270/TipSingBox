@@ -88,6 +88,7 @@ type ListenOptions struct {
 	TCPKeepAliveInterval badoption.Duration `json:"tcp_keep_alive_interval,omitempty"`
 	TCPFastOpen          bool               `json:"tcp_fast_open,omitempty"`
 	TCPMultiPath         bool               `json:"tcp_multi_path,omitempty"`
+	TCPCongestion        string             `json:"tcp_congestion,omitempty"` // H: as the dialer's
 	UDPFragment          *bool              `json:"udp_fragment,omitempty"`
 	UDPFragmentDefault   bool               `json:"-"`
 	UDPTimeout           UDPTimeoutCompat   `json:"udp_timeout,omitempty"`
@@ -97,6 +98,10 @@ type ListenOptions struct {
 	ProxyProtocol bool `json:"proxy_protocol,omitempty"`
 	// H: restored; like proxy_protocol, also accepting connections without the header
 	ProxyProtocolAcceptNoHeader bool `json:"proxy_protocol_accept_no_header,omitempty"`
+	// H: the masks on the UDP socket and the TCP connections of the inbound, as on an Xray server
+	FinalMask *FinalMaskOptions `json:"finalmask,omitempty"`
+	// H: as the outbound's, with the same password
+	Mend *MendOptions `json:"mend,omitempty"`
 	// Legacy inbound fields are rejected since sing-box 1.13.0.
 	//nolint:staticcheck
 	InboundOptions `schema:"omit"`

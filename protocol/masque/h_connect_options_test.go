@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/hiddify/warpscan"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/masque"
 	"github.com/sagernet/sing/common/json/badoption"
+	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
@@ -26,7 +28,7 @@ func TestH_MASQUEConnectOptionsValidate(t *testing.T) {
 
 	check, err := dataCheckOptions(option.MASQUEOutboundOptions{MASQUEConnectOptions: option.MASQUEConnectOptions{DataCheck: &option.MASQUEDataCheckOptions{Enabled: true}}})
 	require.NoError(t, err)
-	require.Equal(t, masque.DataCheckOptions{Enabled: true, Timeout: 10 * time.Second, Answers: 2, Resend: 700 * time.Millisecond}, check)
+	require.Equal(t, masque.DataCheckOptions{Enabled: true, Timeout: 10 * time.Second, Answers: 2, Resend: 700 * time.Millisecond, Packets: masque.DefaultDataCheckPackets, Flows: masque.DefaultDataCheckFlows, Download: 100 * 1024, DownloadIdle: 5 * time.Second}, check)
 	check, err = dataCheckOptions(option.MASQUEOutboundOptions{MASQUEConnectOptions: option.MASQUEConnectOptions{DataCheck: &option.MASQUEDataCheckOptions{
 		Enabled: true, Timeout: badoption.Duration(time.Second), Answers: 1, Resolvers: []netip.Addr{netip.MustParseAddr("1.1.1.1")},
 	}}})
@@ -34,6 +36,20 @@ func TestH_MASQUEConnectOptionsValidate(t *testing.T) {
 	require.Equal(t, time.Second, check.Timeout)
 	require.Equal(t, 1, check.Answers)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("1.1.1.1")}, check.Resolvers)
+
+	check, err = dataCheckOptions(option.MASQUEOutboundOptions{MASQUEConnectOptions: option.MASQUEConnectOptions{DataCheck: &option.MASQUEDataCheckOptions{Enabled: true, Download: -1}}})
+	require.NoError(t, err)
+	require.Zero(t, check.Download)
+	require.ErrorContains(t, validateConnectOptions(option.MASQUEOutboundOptions{MASQUEConnectOptions: option.MASQUEConnectOptions{DataCheck: &option.MASQUEDataCheckOptions{
+		Enabled: true, DownloadURLs: []string{"example.com/file"},
+	}}}), "download_urls")
+
+	require.Zero(t, stallTimeout(option.MASQUEOutboundOptions{}), "a server of the user's own may reach no public resolver")
+	warp, err := NewWARPOutbound(context.Background(), log.NewNOPFactory().NewLogger("masque"), "warp", option.MASQUEOutboundOptions{}, &Config{}, M.Socksaddr{}, "")
+	require.NoError(t, err)
+	require.Equal(t, 6*time.Second, stallTimeout(warp.options))
+	require.Equal(t, time.Second, stallTimeout(option.MASQUEOutboundOptions{MASQUEConnectOptions: option.MASQUEConnectOptions{StallTimeout: badoption.Duration(time.Second)}}))
+	require.Zero(t, stallTimeout(option.MASQUEOutboundOptions{MASQUEConnectOptions: option.MASQUEConnectOptions{StallTimeout: -1}}))
 
 	opener, err := tunnelOpener(option.MASQUEOutboundOptions{MASQUEConnectOptions: option.MASQUEConnectOptions{Opener: "auto", OpenerWait: badoption.Duration(time.Second)}})
 	require.NoError(t, err)

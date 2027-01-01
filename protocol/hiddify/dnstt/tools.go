@@ -2,43 +2,50 @@ package dnstt
 
 import (
 	"fmt"
-	"strings"
 
+	multidns "github.com/hiddify/hmrd_multi_resolver_dns"
 	dnstt "github.com/net2share/vaydns/client"
 	"github.com/sagernet/sing-box/common/dnspool"
 	"github.com/sagernet/sing-box/option"
 )
 
-type ResolverS struct {
-	Resolver dnstt.Resolver
-	Auto     bool
-	Tier     int
-}
-
-// getConfigResolvers turns the resolver entries into VayDNS resolvers; "auto" is the built-in
+// getConfigResolvers reads the resolver entries and checks the written ones; "auto" is the built-in
 // list shared by the DNS tunnels (common/dnspool), Soar's discovery candidates for
 // smart_pool.discovery first.
-func getConfigResolvers(options option.DnsttOptions) ([]ResolverS, error) {
-	resolvers := []ResolverS{}
-	for _, candidate := range dnspool.ExpandWith(options.Resolvers, options.SmartPool.DiscoveryOptions()) {
-		resolver, err := getResolver(options, candidate.Address)
-		if err != nil {
+func getConfigResolvers(options option.DnsttOptions) ([]dnspool.Candidate, error) {
+	candidates := dnspool.ExpandWith(options.Resolvers, options.SmartPool.DiscoveryOptions())
+	for _, candidate := range candidates {
+		if candidate.Auto {
+			continue
+		}
+		if _, err := getResolver(options, candidate.Address); err != nil {
 			return nil, fmt.Errorf("invalid resolver address %s: %w", candidate.Address, err)
 		}
-		resolvers = append(resolvers, ResolverS{Resolver: resolver, Auto: candidate.Auto, Tier: candidate.Tier})
 	}
-	return resolvers, nil
+	return candidates, nil
 }
+
+// getResolver is a resolver in VayDNS's form, without a type when only the pool can use it (tcp://).
 func getResolver(options option.DnsttOptions, s string) (dnstt.Resolver, error) {
-	var resolver dnstt.Resolver
-	var err error
-	if _, ok := strings.CutPrefix(s, "https://"); ok {
-		resolver, err = dnstt.NewResolver(dnstt.ResolverTypeDOH, s)
-	} else if dot, ok := strings.CutPrefix(s, "dot://"); ok {
-		resolver, err = dnstt.NewResolver(dnstt.ResolverTypeDOT, dot)
-	} else {
-		resolver, err = dnstt.NewResolver(dnstt.ResolverTypeUDP, s)
+	config, err := multidns.ParseResolverURL(s) // adds the port when there is none
+	if err != nil {
+		return dnstt.Resolver{}, err
 	}
+	if err = dnspool.ValidateResolver(s); err != nil {
+		return dnstt.Resolver{}, err
+	}
+	var resolverType dnstt.ResolverType
+	switch config.Protocol {
+	case multidns.ProtoDoH:
+		resolverType = dnstt.ResolverTypeDOH
+	case multidns.ProtoDoT:
+		resolverType = dnstt.ResolverTypeDOT
+	case multidns.ProtoUDP:
+		resolverType = dnstt.ResolverTypeUDP
+	default:
+		return dnstt.Resolver{}, nil
+	}
+	resolver, err := dnstt.NewResolver(resolverType, config.Address)
 	if err != nil {
 		return resolver, err
 	}

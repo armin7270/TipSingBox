@@ -1,4 +1,4 @@
-// Package finalmask applies Xray-core finalmask masks (fragment, noise, header-custom, sudoku,
+// Package finalmask applies Xray-core finalmask masks (fragment, noise, header-custom, tsudoku,
 // salamander, xdns, udphop, merge, oob, ...) to the connections a sing-box dialer opens. The masks
 // themselves are Xray-core's, except merge and oob; this package parses the Xray JSON form and
 // dials through the masks.
@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/sagernet/sing-box/hiddify/tcpreset"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 
-	xfinalmask "github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask/header/custom"
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 	"google.golang.org/protobuf/proto"
 )
@@ -19,8 +21,10 @@ import (
 // Masks holds the built masks of one dialer, in the order of the options: the first tcp mask is
 // the outermost, the last one is next to the socket.
 type Masks struct {
-	tcp []xfinalmask.TCPMask
-	udp []xfinalmask.UDPMask
+	tcp []internet.TCPMask
+	udp []internet.UDPMask
+	// reset is how to open the socket, nil for the usual way
+	reset *tcpreset.Options
 }
 
 // Build parses and validates options; it returns nil when there is nothing to apply.
@@ -30,11 +34,17 @@ func Build(options *option.FinalMaskOptions) (*Masks, error) {
 	}
 	masks := &Masks{}
 	for i, item := range options.TCP {
+		if strings.EqualFold(item.Type, tcpResetType) {
+			if err := masks.takeTCPReset(item); err != nil {
+				return nil, E.Cause(err, "finalmask.tcp[", i, "] ", item.Type)
+			}
+			continue
+		}
 		config, err := buildMask(item, true)
 		if err != nil {
 			return nil, E.Cause(err, "finalmask.tcp[", i, "] ", item.Type)
 		}
-		mask, ok := config.(xfinalmask.TCPMask)
+		mask, ok := config.(internet.TCPMask)
 		if !ok {
 			return nil, E.New("finalmask.tcp[", i, "]: ", item.Type, " is not a tcp mask")
 		}
@@ -45,7 +55,10 @@ func Build(options *option.FinalMaskOptions) (*Masks, error) {
 		if err != nil {
 			return nil, E.Cause(err, "finalmask.udp[", i, "] ", item.Type)
 		}
-		mask, ok := config.(xfinalmask.UDPMask)
+		if header, isStandalone := config.(*custom.UDPStandaloneConfig); isStandalone {
+			config = standaloneHeader{header}
+		}
+		mask, ok := config.(internet.UDPMask)
 		if !ok {
 			return nil, E.New("finalmask.udp[", i, "]: ", item.Type, " is not a udp mask")
 		}
@@ -80,7 +93,12 @@ type buildable interface {
 // tcpmaskBuildable is the settings of a mask implemented here rather than in Xray-core (merge,
 // oob): it builds the mask itself.
 type tcpmaskBuildable interface {
-	BuildTcpmask() (xfinalmask.TCPMask, error)
+	BuildTcpmask() (internet.TCPMask, error)
+}
+
+// udpmaskBuildable is that of a UDP mask (mend).
+type udpmaskBuildable interface {
+	BuildUdpmask() (internet.UDPMask, error)
 }
 
 // newMaskConfig mirrors Xray's tcpmaskLoader / udpmaskLoader; it returns a buildable or a
@@ -90,6 +108,10 @@ func newMaskConfig(maskType string, tcp bool) any {
 		switch maskType {
 		case "header-custom":
 			return new(HeaderCustomTCP)
+		case ghostType:
+			return new(GhostMask)
+		case decoy222Type:
+			return new(Decoy222Mask)
 		case "fake-ttl":
 			return new(FakeTTLMask)
 		case "fragment":
@@ -100,8 +122,14 @@ func newMaskConfig(maskType string, tcp bool) any {
 			return new(MirageMask)
 		case "oob":
 			return new(OOBMask)
+		case "proxy-protocol":
+			return new(ProxyProtocol)
+		case SNIFragmentType:
+			return new(SNIFragmentMask)
 		case "sudoku":
 			return new(Sudoku)
+		case "tsudoku":
+			return new(Tsudoku)
 		case "xmc":
 			return new(XMC)
 		}
@@ -110,6 +138,8 @@ func newMaskConfig(maskType string, tcp bool) any {
 	switch maskType {
 	case "header-custom":
 		return new(HeaderCustomUDP)
+	case "mend":
+		return new(MendMask)
 	case "mkcp-legacy":
 		return new(MkcpLegacy)
 	case "noise":
@@ -118,14 +148,20 @@ func newMaskConfig(maskType string, tcp bool) any {
 		return new(Salamander)
 	case "sudoku":
 		return new(Sudoku)
+	case "tsudoku":
+		return new(Tsudoku)
 	case "xdns":
 		return new(xdnsSettings)
 	case "xicmp":
 		return new(Xicmp)
 	case "realm":
 		return new(Realm)
+	case "turn":
+		return new(Turn)
 	case "udphop":
 		return new(UDPHop)
+	case "webrtc":
+		return new(WebRTCMask)
 	}
 	return nil
 }
@@ -146,6 +182,8 @@ func buildMask(item option.FinalMaskItem, tcp bool) (any, error) {
 	switch config := config.(type) {
 	case tcpmaskBuildable:
 		return config.BuildTcpmask()
+	case udpmaskBuildable:
+		return config.BuildUdpmask()
 	case buildable:
 		return config.Build()
 	}
